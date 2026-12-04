@@ -599,7 +599,8 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         Assert.Equal(HttpStatusCode.OK, loginResponse.StatusCode);
         Assert.Contains("finance_control_refresh=", loginResponse.Headers.GetValues("Set-Cookie").Single());
 
-        var before = await CaptureRegistrationAccountStateAsync(email);         Assert.Equal(email, before.User.UserName);
+        var before = await CaptureRegistrationAccountStateAsync(email);
+        Assert.Equal(email, before.User.UserName);
         Assert.Single(before.Sessions);
 
         const string weakPassword = "Abcdefg1";
@@ -1468,5 +1469,3 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
                     85m)]));
     }
 }
-var before = await CaptureRegistrationAccountStateAsync(email);
-        Assert.Equal(email, before.User.UserName);
