@@ -89,7 +89,7 @@ public static class AuthEndpoints
         UserManager<ApplicationUser> userManager,
         IApplicationEmailSender emailSender,
         EmailLinkFactory linkFactory,
-        Microsoft.Extensions.Logging.ILogger<AuthEndpoints> logger,
+        Microsoft.Extensions.Logging.ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
         var errors = ValidateRegistration(request);
@@ -151,7 +151,7 @@ public static class AuthEndpoints
         }
 
         await TrySendConfirmationEmailAsync(
-            user, userManager, emailSender, linkFactory, logger, cancellationToken);
+            user, userManager, emailSender, linkFactory, loggerFactory, cancellationToken);
         return RegistrationAccepted(email);
     }
 
@@ -403,7 +403,7 @@ public static class AuthEndpoints
         UserManager<ApplicationUser> userManager,
         IApplicationEmailSender emailSender,
         EmailLinkFactory linkFactory,
-        Microsoft.Extensions.Logging.ILogger<AuthEndpoints> logger,
+        Microsoft.Extensions.Logging.ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
         var errors = ValidateEmail(request.Email);
@@ -413,7 +413,7 @@ public static class AuthEndpoints
         if (user is not null && !user.EmailConfirmed)
         {
             await TrySendConfirmationEmailAsync(
-                user, userManager, emailSender, linkFactory, logger, cancellationToken);
+                user, userManager, emailSender, linkFactory, loggerFactory, cancellationToken);
         }
 
         return Results.Accepted();
@@ -734,7 +734,7 @@ public static class AuthEndpoints
         UserManager<ApplicationUser> userManager,
         IApplicationEmailSender emailSender,
         EmailLinkFactory linkFactory,
-        Microsoft.Extensions.Logging.ILogger<AuthEndpoints> logger,
+        Microsoft.Extensions.Logging.ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
         try
@@ -743,7 +743,7 @@ public static class AuthEndpoints
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
-            logger.LogError(
+            loggerFactory.CreateLogger(nameof(AuthEndpoints)).LogError(
                 "Email confirmation delivery failed for user {UserId} with exception type {ExceptionType}.",
                 user.Id,
                 exception.GetType().Name);
