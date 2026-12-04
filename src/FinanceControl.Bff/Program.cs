@@ -52,6 +52,8 @@ builder.Services
     .AddIdentityCore<ApplicationUser>(options =>
     {
         options.User.RequireUniqueEmail = true;
+        // The username is the normalized email, so Identity accepts only characters allowed by that policy.
+        options.User.AllowedUserNameCharacters = EmailAddressPolicy.AllowedIdentityUserNameCharacters;
         options.Password.RequiredLength = 8;
         options.Password.RequireDigit = true;
         options.Password.RequireLowercase = true;

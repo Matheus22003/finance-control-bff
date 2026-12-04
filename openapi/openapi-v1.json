@@ -16,6 +16,8 @@
         "tags": [
           "Auth"
         ],
+        "summary": "Register an account",
+        "description": "Registration accepts an ASCII dot-atom local part and an ASCII fully qualified DNS-style domain with at least two labels and a top-level domain of at least two letters or an xn-- punycode label. Whitespace, malformed labels, single-label domains, and known special-use top-level domains (arpa, example, internal, invalid, local, localhost, onion, test) are rejected before user lookup. DNS or mailbox existence is not checked. Password and Identity username validation run before the registration email lookup. Invalid passwords or usernames receive the same HTTP 400 validation fields for new and existing addresses; request-specific trace and correlation identifiers can differ. With a valid password and email, an existing address and a newly created account receive the same HTTP 202 response body. Confirmation delivery is awaited only for a newly created account. If delivery fails, the created account remains unconfirmed and the same generic HTTP 202 is returned; the user can use the resend-confirmation endpoint. A provider timeout after acceptance can make a later explicit resend deliver a duplicate. Existing accounts are unchanged and registration retries do not send duplicate email. Response timing is not guaranteed to be identical because creation waits for synchronous email delivery.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -47,8 +49,8 @@
               }
             }
           },
-          "409": {
-            "description": "Conflict",
+          "429": {
+            "description": "Too Many Requests",
             "content": {
               "application/problem\u002Bjson": {
                 "schema": {
@@ -325,6 +327,7 @@
         "tags": [
           "Auth"
         ],
+        "description": "The new address follows the same strict email policy as registration. The encoded token is cryptographically verified and bound to the user and normalized destination before checking whether another account uses that address. Invalid or expired tokens, a mismatched destination, and an occupied destination return the same generic HTTP 400 ProblemDetails. Rejected requests do not change account or session state. A valid token and free destination update email and username and revoke existing sessions.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -348,16 +351,6 @@
                 }
               }
             }
-          },
-          "409": {
-            "description": "Conflict",
-            "content": {
-              "application/problem\u002Bjson": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
-                }
-              }
-            }
           }
         }
       }
@@ -367,6 +360,7 @@
         "tags": [
           "Auth"
         ],
+        "description": "Returns HTTP 202 for valid addresses whether an unconfirmed account exists or not. Confirmation delivery is awaited for an existing unconfirmed account; a delivery failure is logged and the same generic HTTP 202 is returned. A later explicit resend can produce a duplicate if the provider accepted a message before reporting a failure.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -5709,6 +5703,7 @@
         "tags": [
           "Users"
         ],
+        "description": "The new address must use an ASCII dot-atom local part and an ASCII fully qualified DNS-style domain with at least two labels and a top-level domain of at least two letters or an xn-- punycode label. Whitespace, malformed labels, and known special-use top-level domains (arpa, example, internal, invalid, local, localhost, onion, test) are rejected before account lookup or email delivery. DNS or mailbox existence is not checked. Confirmation delivery is awaited before any account change; if sending fails, the account remains unchanged, although a provider timeout after accepting the message can make a retry deliver a duplicate.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -5735,6 +5730,16 @@
           },
           "409": {
             "description": "Conflict",
+            "content": {
+              "application/problem\u002Bjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
             "content": {
               "application/problem\u002Bjson": {
                 "schema": {
