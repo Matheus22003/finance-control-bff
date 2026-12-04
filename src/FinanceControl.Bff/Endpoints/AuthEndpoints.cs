@@ -24,12 +24,12 @@ public static class AuthEndpoints
         group.MapPost("/auth/register", Register).AllowAnonymous().RequireRateLimiting("auth-sensitive").WithTags("Auth")
             .WithSummary("Register an account")
             .WithDescription(
-                "Password composition is validated before the email lookup. Invalid passwords receive the same " +
+                "Password and Identity username validation run before the email lookup. Invalid passwords receive the same " +
                 "HTTP 400 validation fields for new and existing addresses; request-specific trace and " +
-                "correlation identifiers can differ. With a valid password, both receive HTTP 202 with the " +
+                "correlation identifiers can differ. With a valid password and syntactically valid email, both receive HTTP 202 with the " +
                 "same response body. A confirmation email is sent only for a newly created account. Existing " +
-                "accounts are unchanged and no additional email is sent. Identity username validation uses the " +
-                "email validation contract instead of a narrower username character allowlist. Response timing " +
+                "accounts are unchanged and no additional email is sent. Identity's username character allowlist is disabled so punctuation accepted by the email validator remains valid. The normalized email is the " +
+                "username. Response timing " +
                 "is not guaranteed to be identical because creation waits for synchronous email delivery.")
             .Produces<RegistrationResponse>(202).ProducesValidationProblem().ProducesProblem(429);
         group.MapPost("/auth/login", Login).AllowAnonymous().RequireRateLimiting("auth-sensitive").WithTags("Auth")
