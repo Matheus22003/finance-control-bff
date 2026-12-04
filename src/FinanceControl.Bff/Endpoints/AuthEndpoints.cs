@@ -56,10 +56,13 @@ public static class AuthEndpoints
         group.MapPost("/auth/confirm-email-change", ConfirmEmailChange).AllowAnonymous()
             .RequireRateLimiting("auth-sensitive").WithTags("Auth")
             .WithDescription(
-                "The new address follows the same strict email policy as registration. Invalid addresses are " +
-                "rejected before user lookup. After a valid confirmation token, Identity updates the email and " +
-                "username together; rejected addresses do not alter account or session state.")
-            .Produces(204).ProducesValidationProblem().ProducesProblem(400).ProducesProblem(409);
+                "The new address follows the same strict email policy as registration. The encoded token is " +
+                "cryptographically verified and bound to the user and normalized destination before checking " +
+                "whether another account uses that address. Invalid or expired tokens, a mismatched destination, " +
+                "and an occupied destination return the same generic HTTP 400 ProblemDetails. Rejected requests " +
+                "do not change account or session state. A valid token and free destination update email and " +
+                "username and revoke existing sessions.")
+            .Produces(204).ProducesValidationProblem().ProducesProblem(400);
         group.MapPost("/auth/resend-confirmation", ResendConfirmation).AllowAnonymous()
             .RequireRateLimiting("auth-sensitive").WithTags("Auth")
             .WithDescription(
@@ -439,11 +442,17 @@ public static class AuthEndpoints
             return InvalidEmailToken();
 
         var normalizedEmail = request.NewEmail.Trim().ToLowerInvariant();
+        var tokenIsValid = await userManager.VerifyUserTokenAsync(
+            user,
+            userManager.Options.Tokens.ChangeEmailTokenProvider,
+            UserManager<ApplicationUser>.GetChangeEmailTokenPurpose(normalizedEmail),
+            token);
+        if (!tokenIsValid) return InvalidEmailToken();
+
         var existingUser = await userManager.FindByEmailAsync(normalizedEmail);
         if (existingUser is not null && existingUser.Id != user.Id)
         {
-            return Results.Problem(statusCode: 409, title: "Email already registered",
-                detail: "Another account already uses the requested email address.");
+            return InvalidEmailToken();
         }
 
         var candidate = new ApplicationUser
@@ -466,8 +475,7 @@ public static class AuthEndpoints
 
         if (userValidationErrors.Any(IsDuplicateIdentityError))
         {
-            return Results.Problem(statusCode: 409, title: "Email already registered",
-                detail: "Another account already uses the requested email address.");
+            return InvalidEmailToken();
         }
 
         if (!string.Equals(user.Email, normalizedEmail, StringComparison.OrdinalIgnoreCase))

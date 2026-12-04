@@ -13,6 +13,7 @@ using FinanceControl.Bff.Contracts.Ai;
 using FinanceControl.Bff.Contracts.Dashboard;
 using FinanceControl.Bff.Contracts.Reports;
 using FinanceControl.Bff.Contracts.Users;
+using FinanceControl.Bff.Email;
 using FinanceControl.Bff.Notifications;
 using FinanceControl.Bff.Observability;
 using FinanceControl.Bff.Persistence;
@@ -1118,6 +1119,129 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
             password = BffApplicationFactory.DemoPassword
         });
         newLogin.EnsureSuccessStatusCode();
+    }
+
+    [Fact]
+    public async Task ConfirmEmailChange_InvalidOrOccupiedTokensAreGenericAndPreserveAccountState()
+    {
+        var sourceEmail = $"change-source-{Guid.NewGuid():N}@example.com";
+        var occupiedEmail = $"change-occupied-{Guid.NewGuid():N}@example.com";
+        var freeEmail = $"change-free-{Guid.NewGuid():N}@example.com";
+        var sourceAccessToken = await RegisterConfirmAndLoginAsync(sourceEmail);
+        await RegisterConfirmAndLoginAsync(occupiedEmail);
+
+        var sourceBefore = await CaptureRegistrationAccountStateAsync(sourceEmail);
+        var occupiedBefore = await CaptureRegistrationAccountStateAsync(occupiedEmail);
+        Assert.Single(sourceBefore.Sessions);
+        Assert.Single(occupiedBefore.Sessions);
+        var emailCountBefore = _factory.Services.GetRequiredService<TestEmailSender>().Messages.Count;
+        string validOccupiedToken;
+        string validFreeToken;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var sourceUser = await userManager.FindByEmailAsync(sourceEmail);
+            Assert.NotNull(sourceUser);
+            validOccupiedToken = EmailTokenCodec.Encode(
+                await userManager.GenerateChangeEmailTokenAsync(sourceUser, occupiedEmail));
+            validFreeToken = EmailTokenCodec.Encode(
+                await userManager.GenerateChangeEmailTokenAsync(sourceUser, freeEmail));
+        }
+
+        using var anonymousClient = _factory.CreateClient(
+            new Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactoryClientOptions
+            {
+                HandleCookies = false
+            });
+        var invalidToken = EmailTokenCodec.Encode("not-a-valid-protected-token");
+        var invalidFreeResponse = await anonymousClient.PostAsJsonAsync(
+            "/api/v1/auth/confirm-email-change", new
+            {
+                userId = sourceBefore.User.Id,
+                newEmail = freeEmail,
+                token = invalidToken
+            });
+        var invalidOccupiedResponse = await anonymousClient.PostAsJsonAsync(
+            "/api/v1/auth/confirm-email-change", new
+            {
+                userId = sourceBefore.User.Id,
+                newEmail = occupiedEmail,
+                token = invalidToken
+            });
+        var validOccupiedResponse = await anonymousClient.PostAsJsonAsync(
+            "/api/v1/auth/confirm-email-change", new
+            {
+                userId = sourceBefore.User.Id,
+                newEmail = occupiedEmail,
+                token = validOccupiedToken
+            });
+
+        Assert.Equal(HttpStatusCode.BadRequest, invalidFreeResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, invalidOccupiedResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, validOccupiedResponse.StatusCode);
+        Assert.False(invalidFreeResponse.Headers.TryGetValues("Set-Cookie", out _));
+        Assert.False(invalidOccupiedResponse.Headers.TryGetValues("Set-Cookie", out _));
+        Assert.False(validOccupiedResponse.Headers.TryGetValues("Set-Cookie", out _));
+        using var invalidFreeProblem = JsonDocument.Parse(await invalidFreeResponse.Content.ReadAsStringAsync());
+        using var invalidOccupiedProblem = JsonDocument.Parse(
+            await invalidOccupiedResponse.Content.ReadAsStringAsync());
+        using var validOccupiedProblem = JsonDocument.Parse(
+            await validOccupiedResponse.Content.ReadAsStringAsync());
+        Assert.True(JsonNode.DeepEquals(
+            ProblemDetailsWithoutRequestIds(invalidFreeProblem.RootElement),
+            ProblemDetailsWithoutRequestIds(invalidOccupiedProblem.RootElement)));
+        Assert.True(JsonNode.DeepEquals(
+            ProblemDetailsWithoutRequestIds(invalidFreeProblem.RootElement),
+            ProblemDetailsWithoutRequestIds(validOccupiedProblem.RootElement)));
+
+        var sourceAfterRejectedTokens = await CaptureRegistrationAccountStateAsync(sourceEmail);
+        var occupiedAfterRejectedTokens = await CaptureRegistrationAccountStateAsync(occupiedEmail);
+        Assert.Equal(sourceBefore.User, sourceAfterRejectedTokens.User);
+        Assert.Equal(sourceBefore.Sessions, sourceAfterRejectedTokens.Sessions);
+        Assert.Equal(occupiedBefore.User, occupiedAfterRejectedTokens.User);
+        Assert.Equal(occupiedBefore.Sessions, occupiedAfterRejectedTokens.Sessions);
+        Assert.False(await RegistrationUserExistsAsync(freeEmail));
+
+        using var authenticatedChangeRequest = new HttpRequestMessage(
+            HttpMethod.Post, "/api/v1/users/me/email-change")
+        {
+            Content = JsonContent.Create(new
+            {
+                newEmail = occupiedEmail,
+                password = BffApplicationFactory.DemoPassword
+            })
+        };
+        authenticatedChangeRequest.Headers.Authorization =
+            new AuthenticationHeaderValue("Bearer", sourceAccessToken);
+        var authenticatedConflict = await anonymousClient.SendAsync(authenticatedChangeRequest);
+        Assert.Equal(HttpStatusCode.Conflict, authenticatedConflict.StatusCode);
+        var sourceAfterAuthenticatedConflict = await CaptureRegistrationAccountStateAsync(sourceEmail);
+        var occupiedAfterAuthenticatedConflict = await CaptureRegistrationAccountStateAsync(occupiedEmail);
+        Assert.Equal(sourceBefore.User, sourceAfterAuthenticatedConflict.User);
+        Assert.Equal(sourceBefore.Sessions, sourceAfterAuthenticatedConflict.Sessions);
+        Assert.Equal(occupiedBefore.User, occupiedAfterAuthenticatedConflict.User);
+        Assert.Equal(occupiedBefore.Sessions, occupiedAfterAuthenticatedConflict.Sessions);
+
+        var validFreeResponse = await anonymousClient.PostAsJsonAsync(
+            "/api/v1/auth/confirm-email-change", new
+            {
+                userId = sourceBefore.User.Id,
+                newEmail = freeEmail,
+                token = validFreeToken
+            });
+        Assert.Equal(HttpStatusCode.NoContent, validFreeResponse.StatusCode);
+        Assert.False(await RegistrationUserExistsAsync(sourceEmail));
+        Assert.True(await RegistrationUserExistsAsync(freeEmail));
+        var sourceAfterValidChange = await CaptureRegistrationAccountStateAsync(freeEmail);
+        Assert.Equal(sourceBefore.User.Id, sourceAfterValidChange.User.Id);
+        Assert.Equal(freeEmail, sourceAfterValidChange.User.Email);
+        Assert.Equal(freeEmail, sourceAfterValidChange.User.UserName);
+        Assert.Single(sourceAfterValidChange.Sessions);
+        Assert.All(sourceAfterValidChange.Sessions, session => Assert.NotNull(session.RevokedAt));
+        var occupiedAfterValidChange = await CaptureRegistrationAccountStateAsync(occupiedEmail);
+        Assert.Equal(occupiedBefore.User, occupiedAfterValidChange.User);
+        Assert.Equal(occupiedBefore.Sessions, occupiedAfterValidChange.Sessions);
+        Assert.Equal(emailCountBefore, _factory.Services.GetRequiredService<TestEmailSender>().Messages.Count);
     }
 
     [Fact]

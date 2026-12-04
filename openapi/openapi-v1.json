@@ -327,7 +327,7 @@
         "tags": [
           "Auth"
         ],
-        "description": "The new address follows the same strict email policy as registration. Invalid addresses are rejected before user lookup. After a valid confirmation token, Identity updates the email and username together; rejected addresses do not alter account or session state.",
+        "description": "The new address follows the same strict email policy as registration. The encoded token is cryptographically verified and bound to the user and normalized destination before checking whether another account uses that address. Invalid or expired tokens, a mismatched destination, and an occupied destination return the same generic HTTP 400 ProblemDetails. Rejected requests do not change account or session state. A valid token and free destination update email and username and revoke existing sessions.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -344,16 +344,6 @@
           },
           "400": {
             "description": "Bad Request",
-            "content": {
-              "application/problem\u002Bjson": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Conflict",
             "content": {
               "application/problem\u002Bjson": {
                 "schema": {
