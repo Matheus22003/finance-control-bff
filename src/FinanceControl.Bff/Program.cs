@@ -52,6 +52,8 @@ builder.Services
     .AddIdentityCore<ApplicationUser>(options =>
     {
         options.User.RequireUniqueEmail = true;
+        // Usernames are validated email addresses, not a separate user-facing handle.
+        options.User.AllowedUserNameCharacters = null;
         options.Password.RequiredLength = 8;
         options.Password.RequireDigit = true;
         options.Password.RequireLowercase = true;

@@ -17,7 +17,7 @@
           "Auth"
         ],
         "summary": "Register an account",
-        "description": "Password composition is validated before the email lookup. Invalid passwords receive the same HTTP 400 validation fields for new and existing addresses; request-specific trace and correlation identifiers can differ. With a valid password, both receive HTTP 202 with the same response body. A confirmation email is sent only for a newly created account. Existing accounts are unchanged and no additional email is sent. Response timing is not guaranteed to be identical because creation waits for synchronous email delivery.",
+        "description": "Password and Identity username validation failures are returned before selecting a registration result. Invalid passwords or usernames receive the same HTTP 400 validation fields for new and existing addresses; request-specific trace and correlation identifiers can differ. Duplicate Identity email or username results receive the generic HTTP 202 response. Usernames are validated email addresses, and Identity does not apply a narrower username character allowlist. With a valid new address, an account is created and confirmation delivery is awaited. Existing accounts are unchanged and no additional email is sent. Response timing is not guaranteed to be identical because new-account creation waits for synchronous email delivery.",
         "requestBody": {
           "content": {
             "application/json": {

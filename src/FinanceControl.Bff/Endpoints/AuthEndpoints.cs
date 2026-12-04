@@ -28,8 +28,9 @@ public static class AuthEndpoints
                 "HTTP 400 validation fields for new and existing addresses; request-specific trace and " +
                 "correlation identifiers can differ. With a valid password, both receive HTTP 202 with the " +
                 "same response body. A confirmation email is sent only for a newly created account. Existing " +
-                "accounts are unchanged and no additional email is sent. Response timing is not guaranteed to " +
-                "be identical because creation waits for synchronous email delivery.")
+                "accounts are unchanged and no additional email is sent. Identity username validation uses the " +
+                "email validation contract instead of a narrower username character allowlist. Response timing " +
+                "is not guaranteed to be identical because creation waits for synchronous email delivery.")
             .Produces<RegistrationResponse>(202).ProducesValidationProblem().ProducesProblem(429);
         group.MapPost("/auth/login", Login).AllowAnonymous().RequireRateLimiting("auth-sensitive").WithTags("Auth")
             .Produces<LoginResponse>().ProducesValidationProblem().ProducesProblem(401).ProducesProblem(403);
@@ -95,6 +96,23 @@ public static class AuthEndpoints
             });
         }
 
+        var userValidationErrors = await ValidateIdentityUserAsync(userManager, user);
+        var nonDuplicateUserErrors = userValidationErrors
+            .Where(error => !IsDuplicateIdentityError(error))
+            .ToArray();
+        if (nonDuplicateUserErrors.Length > 0)
+        {
+            return Results.ValidationProblem(new Dictionary<string, string[]>
+            {
+                ["email"] = nonDuplicateUserErrors.Select(error => error.Description).ToArray()
+            });
+        }
+
+        if (userValidationErrors.Any(IsDuplicateIdentityError))
+        {
+            return RegistrationAccepted(email);
+        }
+
         if (await userManager.FindByEmailAsync(email) is not null)
         {
             return RegistrationAccepted(email);
@@ -103,8 +121,7 @@ public static class AuthEndpoints
         var result = await userManager.CreateAsync(user, request.Password);
         if (!result.Succeeded)
         {
-            if (result.Errors.Any(error =>
-                    error.Code is "DuplicateEmail" or "DuplicateUserName"))
+            if (result.Errors.Any(IsDuplicateIdentityError))
             {
                 return RegistrationAccepted(email);
             }
@@ -121,6 +138,23 @@ public static class AuthEndpoints
 
     private static IResult RegistrationAccepted(string email) =>
         Results.Accepted(null, new RegistrationResponse(email, RegistrationMessage));
+
+    private static async Task<IReadOnlyList<IdentityError>> ValidateIdentityUserAsync(
+        UserManager<ApplicationUser> userManager,
+        ApplicationUser user)
+    {
+        var errors = new List<IdentityError>();
+        foreach (var validator in userManager.UserValidators)
+        {
+            var result = await validator.ValidateAsync(userManager, user);
+            if (!result.Succeeded) errors.AddRange(result.Errors);
+        }
+
+        return errors;
+    }
+
+    private static bool IsDuplicateIdentityError(IdentityError error) =>
+        error.Code is "DuplicateEmail" or "DuplicateUserName";
 
     private static async Task<IReadOnlyList<IdentityError>> ValidatePasswordAsync(
         UserManager<ApplicationUser> userManager,

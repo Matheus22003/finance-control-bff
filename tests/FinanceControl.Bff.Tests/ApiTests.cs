@@ -563,7 +563,7 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
     [Fact]
     public async Task Register_WeakPasswordMatchesForExistingAndNewEmailAndStrongDuplicateIsGeneric()
     {
-        var email = $"existing-{Guid.NewGuid():N}@test.local";
+        var email = $"o'hara-existing-{Guid.NewGuid():N}@test.local";
         var password = BffApplicationFactory.DemoPassword;
         var firstResponse = await _client.PostAsJsonAsync("/api/v1/auth/register", new
         {
@@ -609,7 +609,7 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
             email,
             password = weakPassword
         });
-        var weakNewEmail = $"weak-{Guid.NewGuid():N}@test.local";
+        var weakNewEmail = $"o'hara-new-{Guid.NewGuid():N}@test.local";
         var weakNewResponse = await _client.PostAsJsonAsync("/api/v1/auth/register", new
         {
             displayName = "New account attempt",
@@ -845,7 +845,7 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         Assert.Equal("application/json", exportResponse.Content.Headers.ContentType?.MediaType);
         Assert.NotNull(exportResponse.Content.Headers.ContentDisposition?.FileNameStar);
 
-        var newEmail = $"changed-{Guid.NewGuid():N}@test.local";
+        var newEmail = $"o'hara-change-{Guid.NewGuid():N}@test.local";
         using var emailRequest = new HttpRequestMessage(HttpMethod.Post, "/api/v1/users/me/email-change")
         {
             Content = JsonContent.Create(new
@@ -871,6 +871,14 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
             token = link.Token
         });
         Assert.Equal(HttpStatusCode.NoContent, confirmation.StatusCode);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var changedUser = await userManager.FindByEmailAsync(newEmail);
+            Assert.NotNull(changedUser);
+            Assert.Equal(newEmail, changedUser.UserName);
+        }
 
         var oldLogin = await _client.PostAsJsonAsync("/api/v1/auth/login", new
         {
