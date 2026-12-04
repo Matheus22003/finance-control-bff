@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using FinanceControl.Bff.Auth;
 using FinanceControl.Bff.Clients;
@@ -560,7 +561,7 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
     }
 
     [Fact]
-    public async Task Register_WithExistingEmail_ReturnsSameAcceptedResponseWithoutChangingAccountOrSession()
+    public async Task Register_WeakPasswordMatchesForExistingAndNewEmailAndStrongDuplicateIsGeneric()
     {
         var email = $"existing-{Guid.NewGuid():N}@test.local";
         var password = BffApplicationFactory.DemoPassword;
@@ -600,6 +601,44 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
 
         var before = await CaptureRegistrationAccountStateAsync(email);
         Assert.Single(before.Sessions);
+
+        const string weakPassword = "Abcdefg1";
+        var weakExistingResponse = await _client.PostAsJsonAsync("/api/v1/auth/register", new
+        {
+            displayName = "Existing account attempt",
+            email,
+            password = weakPassword
+        });
+        var weakNewEmail = $"weak-{Guid.NewGuid():N}@test.local";
+        var weakNewResponse = await _client.PostAsJsonAsync("/api/v1/auth/register", new
+        {
+            displayName = "New account attempt",
+            email = weakNewEmail,
+            password = weakPassword
+        });
+
+        Assert.Equal(HttpStatusCode.BadRequest, weakExistingResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, weakNewResponse.StatusCode);
+        Assert.Equal("application/problem+json", weakExistingResponse.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("application/problem+json", weakNewResponse.Content.Headers.ContentType?.MediaType);
+        Assert.False(weakExistingResponse.Headers.TryGetValues("Set-Cookie", out _));
+        Assert.False(weakNewResponse.Headers.TryGetValues("Set-Cookie", out _));
+        using var weakExistingProblem = JsonDocument.Parse(
+            await weakExistingResponse.Content.ReadAsStringAsync());
+        using var weakNewProblem = JsonDocument.Parse(await weakNewResponse.Content.ReadAsStringAsync());
+        Assert.Equal(400, weakExistingProblem.RootElement.GetProperty("status").GetInt32());
+        Assert.Equal(400, weakNewProblem.RootElement.GetProperty("status").GetInt32());
+        Assert.True(weakExistingProblem.RootElement.GetProperty("errors").GetProperty("password")
+            .GetArrayLength() > 0);
+        Assert.True(JsonNode.DeepEquals(
+            ProblemDetailsWithoutRequestIds(weakExistingProblem.RootElement),
+            ProblemDetailsWithoutRequestIds(weakNewProblem.RootElement)));
+        Assert.False(await RegistrationUserExistsAsync(weakNewEmail));
+        Assert.DoesNotContain(emailSender.Messages, message => message.RecipientAddress == weakNewEmail);
+
+        var afterWeakAttempts = await CaptureRegistrationAccountStateAsync(email);
+        Assert.Equal(before.User, afterWeakAttempts.User);
+        Assert.Equal(before.Sessions, afterWeakAttempts.Sessions);
 
         var duplicateResponse = await _client.PostAsJsonAsync("/api/v1/auth/register", new
         {
@@ -1253,6 +1292,23 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         var user = await userManager.FindByEmailAsync(email);
         Assert.NotNull(user);
         return await userManager.CheckPasswordAsync(user, password);
+    }
+
+    private async Task<bool> RegistrationUserExistsAsync(string email)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var user = await userManager.FindByEmailAsync(email);
+        return user is not null;
+    }
+
+    private static JsonNode ProblemDetailsWithoutRequestIds(JsonElement problemDetails)
+    {
+        var body = JsonNode.Parse(problemDetails.GetRawText())?.AsObject()
+            ?? throw new InvalidOperationException("The validation ProblemDetails body was empty.");
+        body.Remove("traceId");
+        body.Remove("correlationId");
+        return body;
     }
 
     private static (Guid UserId, string Token) ExtractSecurityLink(string htmlBody)

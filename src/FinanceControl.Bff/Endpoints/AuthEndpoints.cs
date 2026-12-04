@@ -24,9 +24,12 @@ public static class AuthEndpoints
         group.MapPost("/auth/register", Register).AllowAnonymous().RequireRateLimiting("auth-sensitive").WithTags("Auth")
             .WithSummary("Register an account")
             .WithDescription(
-                "Returns HTTP 202 with an identical response for new and already-registered email addresses. " +
-                "A confirmation email is sent only when a new account is created; existing accounts are not " +
-                "modified and do not receive another email. The response does not disclose account existence.")
+                "Password composition is validated before the email lookup. Invalid passwords receive the same " +
+                "HTTP 400 validation fields for new and existing addresses; request-specific trace and " +
+                "correlation identifiers can differ. With a valid password, both receive HTTP 202 with the " +
+                "same response body. A confirmation email is sent only for a newly created account. Existing " +
+                "accounts are unchanged and no additional email is sent. Response timing is not guaranteed to " +
+                "be identical because creation waits for synchronous email delivery.")
             .Produces<RegistrationResponse>(202).ProducesValidationProblem().ProducesProblem(429);
         group.MapPost("/auth/login", Login).AllowAnonymous().RequireRateLimiting("auth-sensitive").WithTags("Auth")
             .Produces<LoginResponse>().ProducesValidationProblem().ProducesProblem(401).ProducesProblem(403);
@@ -74,11 +77,6 @@ public static class AuthEndpoints
         if (errors.Count > 0) return Results.ValidationProblem(errors);
 
         var email = request.Email.Trim().ToLowerInvariant();
-        if (await userManager.FindByEmailAsync(email) is not null)
-        {
-            return RegistrationAccepted(email);
-        }
-
         var user = new ApplicationUser
         {
             Id = Guid.NewGuid(),
@@ -87,6 +85,21 @@ public static class AuthEndpoints
             DisplayName = request.DisplayName.Trim(),
             EmailConfirmed = false
         };
+
+        var passwordErrors = await ValidatePasswordAsync(userManager, user, request.Password);
+        if (passwordErrors.Count > 0)
+        {
+            return Results.ValidationProblem(new Dictionary<string, string[]>
+            {
+                ["password"] = passwordErrors.Select(error => error.Description).ToArray()
+            });
+        }
+
+        if (await userManager.FindByEmailAsync(email) is not null)
+        {
+            return RegistrationAccepted(email);
+        }
+
         var result = await userManager.CreateAsync(user, request.Password);
         if (!result.Succeeded)
         {
@@ -108,6 +121,21 @@ public static class AuthEndpoints
 
     private static IResult RegistrationAccepted(string email) =>
         Results.Accepted(null, new RegistrationResponse(email, RegistrationMessage));
+
+    private static async Task<IReadOnlyList<IdentityError>> ValidatePasswordAsync(
+        UserManager<ApplicationUser> userManager,
+        ApplicationUser user,
+        string password)
+    {
+        var errors = new List<IdentityError>();
+        foreach (var validator in userManager.PasswordValidators)
+        {
+            var result = await validator.ValidateAsync(userManager, user, password);
+            if (!result.Succeeded) errors.AddRange(result.Errors);
+        }
+
+        return errors;
+    }
 
     private static async Task<IResult> Login(
         LoginRequest request,

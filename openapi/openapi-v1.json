@@ -17,7 +17,7 @@
           "Auth"
         ],
         "summary": "Register an account",
-        "description": "Returns HTTP 202 with an identical response for new and already-registered email addresses. A confirmation email is sent only when a new account is created; existing accounts are not modified and do not receive another email. The response does not disclose account existence.",
+        "description": "Password composition is validated before the email lookup. Invalid passwords receive the same HTTP 400 validation fields for new and existing addresses; request-specific trace and correlation identifiers can differ. With a valid password, both receive HTTP 202 with the same response body. A confirmation email is sent only for a newly created account. Existing accounts are unchanged and no additional email is sent. Response timing is not guaranteed to be identical because creation waits for synchronous email delivery.",
         "requestBody": {
           "content": {
             "application/json": {
