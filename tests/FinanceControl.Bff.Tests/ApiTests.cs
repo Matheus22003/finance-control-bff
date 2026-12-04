@@ -580,8 +580,8 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         Assert.Equal(RegistrationMessage, firstRegistration.Message);
 
         var emailSender = _factory.Services.GetRequiredService<TestEmailSender>();
-        var confirmationEmail = Assert.Single(emailSender.Messages.Where(message =>
-            message.RecipientAddress == email && message.Subject.Contains("Confirme", StringComparison.Ordinal)));
+        var confirmationEmail = Assert.Single(emailSender.Messages, message =>
+            message.RecipientAddress == email && message.Subject.Contains("Confirme", StringComparison.Ordinal));
         var (userId, token) = ExtractSecurityLink(confirmationEmail.HtmlBody);
         var confirmation = await _client.PostAsJsonAsync("/api/v1/auth/confirm-email", new
         {
@@ -619,8 +619,8 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         var after = await CaptureRegistrationAccountStateAsync(email);
         Assert.Equal(before.User, after.User);
         Assert.Equal(before.Sessions, after.Sessions);
-        Assert.Single(emailSender.Messages.Where(message =>
-            message.RecipientAddress == email && message.Subject.Contains("Confirme", StringComparison.Ordinal)));
+        Assert.Single(emailSender.Messages, message =>
+            message.RecipientAddress == email && message.Subject.Contains("Confirme", StringComparison.Ordinal));
         Assert.True(await VerifyExistingPasswordAsync(email, password));
         Assert.False(await VerifyExistingPasswordAsync(email, "DifferentStrongPassword789!"));
     }
