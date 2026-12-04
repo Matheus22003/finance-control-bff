@@ -24,13 +24,21 @@ public static class AuthEndpoints
         group.MapPost("/auth/register", Register).AllowAnonymous().RequireRateLimiting("auth-sensitive").WithTags("Auth")
             .WithSummary("Register an account")
             .WithDescription(
-                "Password and Identity username validation run before the registration email lookup. Invalid passwords or usernames receive the same " +
-                "HTTP 400 validation fields for new and existing addresses; request-specific trace and " +
-                "correlation identifiers can differ. With a valid password and syntactically valid email, an existing address and a newly created account receive the same HTTP 202 response body. " +
-                "A confirmation email is sent only for a newly created account. Existing " +
-                "accounts are unchanged and no additional email is sent. Identity's username character allowlist is disabled so punctuation accepted by the email validator remains valid. The normalized email is the " +
-                "username. Response timing " +
-                "is not guaranteed to be identical because creation waits for synchronous email delivery.")
+                "Registration accepts an ASCII dot-atom local part and an ASCII fully qualified DNS-style domain " +
+                "with at least two labels and a top-level domain of at least two letters or an xn-- punycode label. " +
+                "Whitespace, malformed labels, single-label domains, and known special-use top-level domains " +
+                "(arpa, example, internal, invalid, local, localhost, onion, test) are rejected before user lookup. " +
+                "DNS or mailbox existence is not checked. " +
+                "Password and Identity username validation run before the registration email lookup. Invalid " +
+                "passwords or usernames receive the same HTTP 400 validation fields for new and existing " +
+                "addresses; request-specific trace and correlation identifiers can differ. With a valid password " +
+                "and email, an existing address and a newly created account receive the same HTTP 202 response " +
+                "body. Confirmation delivery is awaited only for a newly created account. If delivery fails, the " +
+                "created account remains unconfirmed and the same generic HTTP 202 is returned; the user can use " +
+                "the resend-confirmation endpoint. A provider timeout after acceptance can make a later explicit " +
+                "resend deliver a duplicate. Existing accounts are unchanged and registration retries do not " +
+                "send duplicate email. Response timing is not guaranteed to be identical because creation waits " +
+                "for synchronous email delivery.")
             .Produces<RegistrationResponse>(202).ProducesValidationProblem().ProducesProblem(429);
         group.MapPost("/auth/login", Login).AllowAnonymous().RequireRateLimiting("auth-sensitive").WithTags("Auth")
             .Produces<LoginResponse>().ProducesValidationProblem().ProducesProblem(401).ProducesProblem(403);
@@ -47,9 +55,18 @@ public static class AuthEndpoints
             .Produces(204).ProducesValidationProblem().ProducesProblem(400);
         group.MapPost("/auth/confirm-email-change", ConfirmEmailChange).AllowAnonymous()
             .RequireRateLimiting("auth-sensitive").WithTags("Auth")
+            .WithDescription(
+                "The new address follows the same strict email policy as registration. Invalid addresses are " +
+                "rejected before user lookup. After a valid confirmation token, Identity updates the email and " +
+                "username together; rejected addresses do not alter account or session state.")
             .Produces(204).ProducesValidationProblem().ProducesProblem(400).ProducesProblem(409);
         group.MapPost("/auth/resend-confirmation", ResendConfirmation).AllowAnonymous()
             .RequireRateLimiting("auth-sensitive").WithTags("Auth")
+            .WithDescription(
+                "Returns HTTP 202 for valid addresses whether an unconfirmed account exists or not. Confirmation " +
+                "delivery is awaited for an existing unconfirmed account; a delivery failure is logged and the " +
+                "same generic HTTP 202 is returned. A later explicit resend can produce a duplicate if the " +
+                "provider accepted a message before reporting a failure.")
             .Produces(202).ProducesValidationProblem();
         group.MapPost("/auth/forgot-password", ForgotPassword).AllowAnonymous()
             .RequireRateLimiting("auth-sensitive").WithTags("Auth")
@@ -72,6 +89,7 @@ public static class AuthEndpoints
         UserManager<ApplicationUser> userManager,
         IApplicationEmailSender emailSender,
         EmailLinkFactory linkFactory,
+        Microsoft.Extensions.Logging.ILogger<AuthEndpoints> logger,
         CancellationToken cancellationToken)
     {
         var errors = ValidateRegistration(request);
@@ -132,14 +150,15 @@ public static class AuthEndpoints
             });
         }
 
-        await SendConfirmationEmailAsync(user, userManager, emailSender, linkFactory, cancellationToken);
+        await TrySendConfirmationEmailAsync(
+            user, userManager, emailSender, linkFactory, logger, cancellationToken);
         return RegistrationAccepted(email);
     }
 
     private static IResult RegistrationAccepted(string email) =>
         Results.Accepted(null, new RegistrationResponse(email, RegistrationMessage));
 
-    private static async Task<IReadOnlyList<IdentityError>> ValidateIdentityUserAsync(
+    internal static async Task<IReadOnlyList<IdentityError>> ValidateIdentityUserAsync(
         UserManager<ApplicationUser> userManager,
         ApplicationUser user)
     {
@@ -153,7 +172,7 @@ public static class AuthEndpoints
         return errors;
     }
 
-    private static bool IsDuplicateIdentityError(IdentityError error) =>
+    internal static bool IsDuplicateIdentityError(IdentityError error) =>
         error.Code is "DuplicateEmail" or "DuplicateUserName";
 
     private static async Task<IReadOnlyList<IdentityError>> ValidatePasswordAsync(
@@ -384,6 +403,7 @@ public static class AuthEndpoints
         UserManager<ApplicationUser> userManager,
         IApplicationEmailSender emailSender,
         EmailLinkFactory linkFactory,
+        Microsoft.Extensions.Logging.ILogger<AuthEndpoints> logger,
         CancellationToken cancellationToken)
     {
         var errors = ValidateEmail(request.Email);
@@ -392,7 +412,8 @@ public static class AuthEndpoints
         var user = await userManager.FindByEmailAsync(request.Email.Trim());
         if (user is not null && !user.EmailConfirmed)
         {
-            await SendConfirmationEmailAsync(user, userManager, emailSender, linkFactory, cancellationToken);
+            await TrySendConfirmationEmailAsync(
+                user, userManager, emailSender, linkFactory, logger, cancellationToken);
         }
 
         return Results.Accepted();
@@ -409,7 +430,8 @@ public static class AuthEndpoints
         CancellationToken cancellationToken)
     {
         var errors = ValidateTokenRequest(request.UserId, request.Token);
-        foreach (var error in ValidateEmail(request.NewEmail)) errors[error.Key] = error.Value;
+        foreach (var error in ValidateRoutableEmail(request.NewEmail, "newEmail"))
+            errors[error.Key] = error.Value;
         if (errors.Count > 0) return Results.ValidationProblem(errors);
 
         var user = await userManager.FindByIdAsync(request.UserId.ToString());
@@ -424,13 +446,42 @@ public static class AuthEndpoints
                 detail: "Another account already uses the requested email address.");
         }
 
-        if (!string.Equals(user.Email, normalizedEmail, StringComparison.OrdinalIgnoreCase))
+        var candidate = new ApplicationUser
         {
-            var emailResult = await userManager.ChangeEmailAsync(user, normalizedEmail, token);
-            if (!emailResult.Succeeded) return InvalidEmailToken();
+            Id = user.Id,
+            UserName = normalizedEmail,
+            Email = normalizedEmail
+        };
+        var userValidationErrors = await ValidateIdentityUserAsync(userManager, candidate);
+        var nonDuplicateUserErrors = userValidationErrors
+            .Where(error => !IsDuplicateIdentityError(error))
+            .ToArray();
+        if (nonDuplicateUserErrors.Length > 0)
+        {
+            return Results.ValidationProblem(new Dictionary<string, string[]>
+            {
+                ["newEmail"] = nonDuplicateUserErrors.Select(error => error.Description).ToArray()
+            });
         }
 
-        if (!string.Equals(user.UserName, normalizedEmail, StringComparison.OrdinalIgnoreCase))
+        if (userValidationErrors.Any(IsDuplicateIdentityError))
+        {
+            return Results.Problem(statusCode: 409, title: "Email already registered",
+                detail: "Another account already uses the requested email address.");
+        }
+
+        if (!string.Equals(user.Email, normalizedEmail, StringComparison.OrdinalIgnoreCase))
+        {
+            var originalUserName = user.UserName;
+            user.UserName = normalizedEmail;
+            var emailResult = await userManager.ChangeEmailAsync(user, normalizedEmail, token);
+            if (!emailResult.Succeeded)
+            {
+                user.UserName = originalUserName;
+                return InvalidEmailToken();
+            }
+        }
+        else if (!string.Equals(user.UserName, normalizedEmail, StringComparison.OrdinalIgnoreCase))
         {
             var userNameResult = await userManager.SetUserNameAsync(user, normalizedEmail);
             if (!userNameResult.Succeeded) return IdentityFailure(userNameResult);
@@ -678,6 +729,27 @@ public static class AuthEndpoints
             cancellationToken);
     }
 
+    private static async Task TrySendConfirmationEmailAsync(
+        ApplicationUser user,
+        UserManager<ApplicationUser> userManager,
+        IApplicationEmailSender emailSender,
+        EmailLinkFactory linkFactory,
+        Microsoft.Extensions.Logging.ILogger<AuthEndpoints> logger,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await SendConfirmationEmailAsync(user, userManager, emailSender, linkFactory, cancellationToken);
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger.LogError(
+                "Email confirmation delivery failed for user {UserId} with exception type {ExceptionType}.",
+                user.Id,
+                exception.GetType().Name);
+        }
+    }
+
     private static async Task RevokeAllSessionsAsync(
         Guid userId,
         BffDbContext dbContext,
@@ -734,8 +806,18 @@ public static class AuthEndpoints
     private static Dictionary<string, string[]> ValidateRegistration(RegisterRequest request)
     {
         var errors = ValidateLogin(new LoginRequest(request.Email, request.Password));
+        foreach (var error in ValidateRoutableEmail(request.Email, "email"))
+            errors[error.Key] = error.Value;
         if (string.IsNullOrWhiteSpace(request.DisplayName)) errors["displayName"] = ["Display name is required."];
         else if (request.DisplayName.Trim().Length > 120) errors["displayName"] = ["Display name must contain at most 120 characters."];
+        return errors;
+    }
+
+    private static Dictionary<string, string[]> ValidateRoutableEmail(string? email, string fieldName)
+    {
+        var errors = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(email)) errors[fieldName] = ["Email is required."];
+        else if (!EmailAddressPolicy.IsValid(email)) errors[fieldName] = ["Email must be valid."];
         return errors;
     }
 

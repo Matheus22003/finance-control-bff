@@ -9,6 +9,8 @@ public sealed class TestEmailSender : IApplicationEmailSender
 
     public IReadOnlyList<SentEmail> Messages => _messages.ToArray();
 
+    public string? FailingRecipient { get; set; }
+
     public Task SendAsync(
         string recipientAddress,
         string recipientName,
@@ -16,6 +18,11 @@ public sealed class TestEmailSender : IApplicationEmailSender
         string htmlBody,
         CancellationToken cancellationToken)
     {
+        if (string.Equals(FailingRecipient, recipientAddress, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("The test email sender is configured to fail for this recipient.");
+        }
+
         _messages.Enqueue(new SentEmail(recipientAddress, recipientName, subject, htmlBody));
         return Task.CompletedTask;
     }

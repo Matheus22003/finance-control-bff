@@ -1,4 +1,3 @@
-using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
 using FinanceControl.Bff.Auth;
 using FinanceControl.Bff.Clients.Debt;
@@ -37,10 +36,19 @@ public static class UserEndpoints
 
         users.MapPost("/me/email-change", RequestEmailChange)
             .RequireRateLimiting("auth-sensitive")
+            .WithDescription(
+                "The new address must use an ASCII dot-atom local part and an ASCII fully qualified DNS-style " +
+                "domain with at least two labels and a top-level domain of at least two letters or an xn-- " +
+                "punycode label. Whitespace, malformed labels, and known special-use top-level domains " +
+                "(arpa, example, internal, invalid, local, localhost, onion, test) are rejected before account " +
+                "lookup or email delivery. DNS or mailbox existence is not checked. Confirmation delivery is " +
+                "awaited before any account change; if sending fails, the account remains unchanged, although a " +
+                "provider timeout after accepting the message can make a retry deliver a duplicate.")
             .Produces(StatusCodes.Status202Accepted)
             .ProducesValidationProblem()
             .ProducesProblem(StatusCodes.Status400BadRequest)
-            .ProducesProblem(StatusCodes.Status409Conflict);
+            .ProducesProblem(StatusCodes.Status409Conflict)
+            .ProducesProblem(StatusCodes.Status500InternalServerError);
 
         users.MapGet("/me/avatar", GetAvatar)
             .Produces(StatusCodes.Status200OK, contentType: "image/jpeg")
@@ -156,6 +164,31 @@ public static class UserEndpoints
         }
 
         if (await userManager.FindByEmailAsync(newEmail) is not null)
+        {
+            return Results.Problem(statusCode: StatusCodes.Status409Conflict,
+                title: "Email already registered",
+                detail: "Another account already uses the requested email address.");
+        }
+
+        var candidate = new ApplicationUser
+        {
+            Id = user.Id,
+            UserName = newEmail,
+            Email = newEmail
+        };
+        var identityErrors = await AuthEndpoints.ValidateIdentityUserAsync(userManager, candidate);
+        var nonDuplicateErrors = identityErrors
+            .Where(error => !AuthEndpoints.IsDuplicateIdentityError(error))
+            .ToArray();
+        if (nonDuplicateErrors.Length > 0)
+        {
+            return Results.ValidationProblem(new Dictionary<string, string[]>
+            {
+                ["newEmail"] = nonDuplicateErrors.Select(error => error.Description).ToArray()
+            });
+        }
+
+        if (identityErrors.Any(AuthEndpoints.IsDuplicateIdentityError))
         {
             return Results.Problem(statusCode: StatusCodes.Status409Conflict,
                 title: "Email already registered",
@@ -466,7 +499,7 @@ public static class UserEndpoints
     {
         var errors = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
         if (string.IsNullOrWhiteSpace(request.NewEmail)) errors["newEmail"] = ["New email is required."];
-        else if (!new EmailAddressAttribute().IsValid(request.NewEmail))
+        else if (!EmailAddressPolicy.IsValid(request.NewEmail))
             errors["newEmail"] = ["New email must be valid."];
         if (string.IsNullOrWhiteSpace(request.Password)) errors["password"] = ["Password is required."];
         return errors;

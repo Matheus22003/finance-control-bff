@@ -21,6 +21,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 using Microsoft.AspNetCore.WebUtilities;
 
 namespace FinanceControl.Bff.Tests;
@@ -519,7 +520,7 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
     [Fact]
     public async Task Register_RequiresEmailConfirmationBeforeLogin()
     {
-        var email = $"new-{Guid.NewGuid():N}@test.local";
+        var email = $"new-{Guid.NewGuid():N}@example.com";
         var response = await _client.PostAsJsonAsync("/api/v1/auth/register", new
         {
             displayName = "New user",
@@ -563,7 +564,7 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
     [Fact]
     public async Task Register_ApostropheEmailMatchesForWeakAndStrongPasswordsWithoutChangingExistingAccount()
     {
-        var email = $"o'hara-existing-{Guid.NewGuid():N}@test.local";
+        var email = $"o'hara-existing-{Guid.NewGuid():N}@example.com";
         var password = BffApplicationFactory.DemoPassword;
         var firstResponse = await _client.PostAsJsonAsync("/api/v1/auth/register", new
         {
@@ -606,14 +607,14 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         const string weakPassword = "Abcdefg1";
         var weakExistingResponse = await _client.PostAsJsonAsync("/api/v1/auth/register", new
         {
-            displayName = "Existing account attempt",
+            displayName = "Registration attempt",
             email,
             password = weakPassword
         });
-        var weakNewEmail = $"o'hara-new-{Guid.NewGuid():N}@test.local";
+        var weakNewEmail = $"o'hara-new-{Guid.NewGuid():N}@example.com";
         var weakNewResponse = await _client.PostAsJsonAsync("/api/v1/auth/register", new
         {
-            displayName = "New account attempt",
+            displayName = "Registration attempt",
             email = weakNewEmail,
             password = weakPassword
         });
@@ -643,9 +644,9 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
 
         var duplicateResponse = await _client.PostAsJsonAsync("/api/v1/auth/register", new
         {
-            displayName = "Changed account name",
+            displayName = "Original account",
             email,
-            password = "DifferentStrongPassword789!"
+            password
         });
 
         Assert.Equal(firstResponse.StatusCode, duplicateResponse.StatusCode);
@@ -666,9 +667,165 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
     }
 
     [Fact]
+    public void IdentityUsernameAllowlist_IsRestrictedToEmailPolicyCharacters()
+    {
+        var identityOptions = _factory.Services.GetRequiredService<IOptions<IdentityOptions>>().Value;
+        var allowedCharacters = identityOptions.User.AllowedUserNameCharacters;
+
+        Assert.Equal(EmailAddressPolicy.AllowedIdentityUserNameCharacters, allowedCharacters);
+        Assert.True(allowedCharacters.Contains('@'));
+        Assert.True(allowedCharacters.Contains('\''));
+        Assert.False(allowedCharacters.Contains(' '));
+        Assert.False(allowedCharacters.Contains(','));
+        Assert.False(allowedCharacters.Contains('('));
+        Assert.False(allowedCharacters.Contains('\\'));
+        Assert.True(EmailAddressPolicy.IsValid("o'hara@example.com"));
+        Assert.True(EmailAddressPolicy.IsValid("person@example.xn--p1ai"));
+    }
+
+    [Theory]
+    [InlineData("person name@example.com")]
+    [InlineData("person\r\n@example.com")]
+    [InlineData("person@example")]
+    [InlineData("person@localhost")]
+    [InlineData("person@service.local")]
+    [InlineData("person@example.test")]
+    [InlineData("person@example..com")]
+    [InlineData("person@-example.com")]
+    [InlineData("person@example-.com")]
+    [InlineData("person..name@example.com")]
+    [InlineData("person.@example.com")]
+    [InlineData("person@example.c")]
+    [InlineData("person@example.123")]
+    [InlineData("person@example.com.")]
+    public async Task Register_RejectsMalformedAndNonRoutableEmailAddresses(string email)
+    {
+        var response = await _client.PostAsJsonAsync("/api/v1/auth/register", new
+        {
+            displayName = "Invalid address",
+            email,
+            password = BffApplicationFactory.DemoPassword
+        });
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+        Assert.False(response.Headers.TryGetValues("Set-Cookie", out _));
+        using var problem = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.True(problem.RootElement.GetProperty("errors").TryGetProperty("email", out _));
+        Assert.False(await RegistrationUserExistsAsync(email));
+        Assert.DoesNotContain(_factory.Services.GetRequiredService<TestEmailSender>().Messages,
+            message => message.RecipientAddress == email);
+    }
+
+    [Fact]
+    public async Task Register_MalformedLegacyEmailMatchesNewAddressWithoutChangingExistingAccount()
+    {
+        var existingEmail = $"legacy-{Guid.NewGuid():N}@localhost";
+        var newEmail = $"new-{Guid.NewGuid():N}@localhost";
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var legacyUser = new ApplicationUser
+            {
+                Id = Guid.NewGuid(),
+                UserName = existingEmail,
+                Email = existingEmail,
+                EmailConfirmed = true,
+                DisplayName = "Legacy account"
+            };
+            var created = await userManager.CreateAsync(legacyUser, BffApplicationFactory.DemoPassword);
+            Assert.True(created.Succeeded, string.Join("; ", created.Errors.Select(error => error.Description)));
+        }
+
+        var before = await CaptureRegistrationAccountStateAsync(existingEmail);
+        var existingResponse = await _client.PostAsJsonAsync("/api/v1/auth/register", new
+        {
+            displayName = "Registration attempt",
+            email = existingEmail,
+            password = BffApplicationFactory.DemoPassword
+        });
+        var newResponse = await _client.PostAsJsonAsync("/api/v1/auth/register", new
+        {
+            displayName = "Registration attempt",
+            email = newEmail,
+            password = BffApplicationFactory.DemoPassword
+        });
+
+        Assert.Equal(HttpStatusCode.BadRequest, existingResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, newResponse.StatusCode);
+        using var existingProblem = JsonDocument.Parse(await existingResponse.Content.ReadAsStringAsync());
+        using var newProblem = JsonDocument.Parse(await newResponse.Content.ReadAsStringAsync());
+        Assert.True(JsonNode.DeepEquals(
+            ProblemDetailsWithoutRequestIds(existingProblem.RootElement),
+            ProblemDetailsWithoutRequestIds(newProblem.RootElement)));
+        Assert.True(await RegistrationUserExistsAsync(existingEmail));
+        Assert.False(await RegistrationUserExistsAsync(newEmail));
+        var after = await CaptureRegistrationAccountStateAsync(existingEmail);
+        Assert.Equal(before.User, after.User);
+        Assert.Equal(before.Sessions, after.Sessions);
+        Assert.DoesNotContain(_factory.Services.GetRequiredService<TestEmailSender>().Messages,
+            message => message.RecipientAddress == newEmail);
+    }
+
+    [Fact]
+    public async Task Register_EmailSenderFailureKeepsGenericResponseAndSupportsResend()
+    {
+        var email = $"sender-failure-{Guid.NewGuid():N}@example.com";
+        var emailSender = _factory.Services.GetRequiredService<TestEmailSender>();
+        emailSender.FailingRecipient = email;
+
+        try
+        {
+            var firstResponse = await _client.PostAsJsonAsync("/api/v1/auth/register", new
+            {
+                displayName = "Sender failure",
+                email,
+                password = BffApplicationFactory.DemoPassword
+            });
+            var firstRegistration = await firstResponse.Content.ReadFromJsonAsync<RegistrationResponse>();
+            Assert.Equal(HttpStatusCode.Accepted, firstResponse.StatusCode);
+            Assert.Equal(RegistrationMessage, firstRegistration?.Message);
+            Assert.False(firstResponse.Headers.TryGetValues("Set-Cookie", out _));
+            Assert.True(await RegistrationUserExistsAsync(email));
+
+            var afterCreation = await CaptureRegistrationAccountStateAsync(email);
+            Assert.False(afterCreation.User.EmailConfirmed);
+            Assert.Empty(afterCreation.Sessions);
+
+            var retry = await _client.PostAsJsonAsync("/api/v1/auth/register", new
+            {
+                displayName = "Sender failure",
+                email,
+                password = BffApplicationFactory.DemoPassword
+            });
+            Assert.Equal(HttpStatusCode.Accepted, retry.StatusCode);
+            Assert.Equal(firstRegistration,
+                await retry.Content.ReadFromJsonAsync<RegistrationResponse>());
+            Assert.DoesNotContain(emailSender.Messages, message => message.RecipientAddress == email);
+
+            var failedResend = await _client.PostAsJsonAsync("/api/v1/auth/resend-confirmation", new { email });
+            var missingResend = await _client.PostAsJsonAsync(
+                "/api/v1/auth/resend-confirmation", new { email = $"missing-{Guid.NewGuid():N}@example.com" });
+            Assert.Equal(HttpStatusCode.Accepted, failedResend.StatusCode);
+            Assert.Equal(HttpStatusCode.Accepted, missingResend.StatusCode);
+            Assert.Equal(await failedResend.Content.ReadAsStringAsync(),
+                await missingResend.Content.ReadAsStringAsync());
+
+            emailSender.FailingRecipient = null;
+            var resend = await _client.PostAsJsonAsync("/api/v1/auth/resend-confirmation", new { email });
+            Assert.Equal(HttpStatusCode.Accepted, resend.StatusCode);
+            Assert.Single(emailSender.Messages, message => message.RecipientAddress == email);
+        }
+        finally
+        {
+            emailSender.FailingRecipient = null;
+        }
+    }
+
+    [Fact]
     public async Task ForgotPassword_SendsResetLinkAndNewPasswordCanBeUsed()
     {
-        var email = $"reset-{Guid.NewGuid():N}@test.local";
+        var email = $"reset-{Guid.NewGuid():N}@example.com";
         var register = await _client.PostAsJsonAsync("/api/v1/auth/register", new
         {
             displayName = "Reset user",
@@ -718,7 +875,7 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
     [Fact]
     public async Task ChangePassword_RevokesExistingSessions()
     {
-        var email = $"change-{Guid.NewGuid():N}@test.local";
+        var email = $"change-{Guid.NewGuid():N}@example.com";
         var register = await _client.PostAsJsonAsync("/api/v1/auth/register", new
         {
             displayName = "Change password user",
@@ -788,8 +945,77 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
     [Fact]
     public async Task AccountProfile_SupportsPreferencesAvatarEmailChangeAndExport()
     {
-        var email = $"profile-{Guid.NewGuid():N}@test.local";
+        var email = $"profile-{Guid.NewGuid():N}@example.com";
         var accessToken = await RegisterConfirmAndLoginAsync(email);
+        var emailSender = _factory.Services.GetRequiredService<TestEmailSender>();
+        var originalAccountState = await CaptureRegistrationAccountStateAsync(email);
+        var originalEmailCount = emailSender.Messages.Count;
+
+        using var invalidEmailChangeRequest = new HttpRequestMessage(
+            HttpMethod.Post, "/api/v1/users/me/email-change")
+        {
+            Content = JsonContent.Create(new
+            {
+                newEmail = "person name@example.com",
+                password = BffApplicationFactory.DemoPassword
+            })
+        };
+        invalidEmailChangeRequest.Headers.Authorization =
+            new AuthenticationHeaderValue("Bearer", accessToken);
+        var invalidEmailChange = await _client.SendAsync(invalidEmailChangeRequest);
+        Assert.Equal(HttpStatusCode.BadRequest, invalidEmailChange.StatusCode);
+        using (var problem = JsonDocument.Parse(await invalidEmailChange.Content.ReadAsStringAsync()))
+        {
+            Assert.True(problem.RootElement.GetProperty("errors").TryGetProperty("newEmail", out _));
+        }
+
+        using var invalidConfirmation = await _client.PostAsJsonAsync(
+            "/api/v1/auth/confirm-email-change", new
+            {
+                userId = originalAccountState.User.Id,
+                newEmail = "person@localhost",
+                token = "not-a-valid-token"
+            });
+        Assert.Equal(HttpStatusCode.BadRequest, invalidConfirmation.StatusCode);
+        using (var problem = JsonDocument.Parse(await invalidConfirmation.Content.ReadAsStringAsync()))
+        {
+            Assert.True(problem.RootElement.GetProperty("errors").TryGetProperty("newEmail", out _));
+        }
+
+        var accountAfterInvalidChanges = await CaptureRegistrationAccountStateAsync(email);
+        Assert.Equal(originalAccountState.User, accountAfterInvalidChanges.User);
+        Assert.Equal(originalAccountState.Sessions, accountAfterInvalidChanges.Sessions);
+        Assert.Equal(originalEmailCount, emailSender.Messages.Count);
+
+        var senderFailureEmail = $"sender-failure-{Guid.NewGuid():N}@example.com";
+        emailSender.FailingRecipient = senderFailureEmail;
+        try
+        {
+            using var senderFailureRequest = new HttpRequestMessage(
+                HttpMethod.Post, "/api/v1/users/me/email-change")
+            {
+                Content = JsonContent.Create(new
+                {
+                    newEmail = senderFailureEmail,
+                    password = BffApplicationFactory.DemoPassword
+                })
+            };
+            senderFailureRequest.Headers.Authorization =
+                new AuthenticationHeaderValue("Bearer", accessToken);
+            var senderFailureResponse = await _client.SendAsync(senderFailureRequest);
+            Assert.Equal(HttpStatusCode.InternalServerError, senderFailureResponse.StatusCode);
+        }
+        finally
+        {
+            emailSender.FailingRecipient = null;
+        }
+
+        var accountAfterSenderFailure = await CaptureRegistrationAccountStateAsync(email);
+        Assert.Equal(originalAccountState.User, accountAfterSenderFailure.User);
+        Assert.Equal(originalAccountState.Sessions, accountAfterSenderFailure.Sessions);
+        Assert.Equal(originalEmailCount, emailSender.Messages.Count);
+        Assert.DoesNotContain(emailSender.Messages,
+            message => message.RecipientAddress == senderFailureEmail);
 
         using var profileRequest = new HttpRequestMessage(HttpMethod.Put, "/api/v1/users/me/profile")
         {
@@ -846,7 +1072,7 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         Assert.Equal("application/json", exportResponse.Content.Headers.ContentType?.MediaType);
         Assert.NotNull(exportResponse.Content.Headers.ContentDisposition?.FileNameStar);
 
-        var newEmail = $"o'hara-change-{Guid.NewGuid():N}@test.local";
+        var newEmail = $"o'hara-change-{Guid.NewGuid():N}@example.com";
         using var emailRequest = new HttpRequestMessage(HttpMethod.Post, "/api/v1/users/me/email-change")
         {
             Content = JsonContent.Create(new
@@ -859,7 +1085,6 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         var emailResponse = await _client.SendAsync(emailRequest);
         Assert.Equal(HttpStatusCode.Accepted, emailResponse.StatusCode);
 
-        var emailSender = _factory.Services.GetRequiredService<TestEmailSender>();
         var changeEmail = emailSender.Messages.Last(message => message.RecipientAddress == newEmail);
         var link = ExtractSecurityLink(changeEmail.HtmlBody);
         var parsedLink = new Uri(WebUtility.HtmlDecode(
