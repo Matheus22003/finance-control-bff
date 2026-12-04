@@ -15,11 +15,19 @@ namespace FinanceControl.Bff.Endpoints;
 public static class AuthEndpoints
 {
     private const string CookiePath = "/api/v1/auth";
+    private const string RegistrationMessage =
+        "If a new account was created, check your email for confirmation instructions. " +
+        "If you already have an account, sign in or recover access.";
 
     public static RouteGroupBuilder MapAuthEndpoints(this RouteGroupBuilder group)
     {
         group.MapPost("/auth/register", Register).AllowAnonymous().RequireRateLimiting("auth-sensitive").WithTags("Auth")
-            .Produces<RegistrationResponse>(202).ProducesValidationProblem().ProducesProblem(409);
+            .WithSummary("Register an account")
+            .WithDescription(
+                "Returns HTTP 202 with an identical response for new and already-registered email addresses. " +
+                "A confirmation email is sent only when a new account is created; existing accounts are not " +
+                "modified and do not receive another email. The response does not disclose account existence.")
+            .Produces<RegistrationResponse>(202).ProducesValidationProblem().ProducesProblem(429);
         group.MapPost("/auth/login", Login).AllowAnonymous().RequireRateLimiting("auth-sensitive").WithTags("Auth")
             .Produces<LoginResponse>().ProducesValidationProblem().ProducesProblem(401).ProducesProblem(403);
         group.MapPost("/auth/mobile/login", MobileLogin).AllowAnonymous().RequireRateLimiting("auth-sensitive").WithTags("Mobile Auth")
@@ -68,8 +76,7 @@ public static class AuthEndpoints
         var email = request.Email.Trim().ToLowerInvariant();
         if (await userManager.FindByEmailAsync(email) is not null)
         {
-            return Results.Problem(statusCode: 409, title: "Email already registered",
-                detail: "An account already exists for the supplied email address.");
+            return RegistrationAccepted(email);
         }
 
         var user = new ApplicationUser
@@ -83,6 +90,12 @@ public static class AuthEndpoints
         var result = await userManager.CreateAsync(user, request.Password);
         if (!result.Succeeded)
         {
+            if (result.Errors.Any(error =>
+                    error.Code is "DuplicateEmail" or "DuplicateUserName"))
+            {
+                return RegistrationAccepted(email);
+            }
+
             return Results.ValidationProblem(new Dictionary<string, string[]>
             {
                 ["password"] = result.Errors.Select(error => error.Description).ToArray()
@@ -90,10 +103,11 @@ public static class AuthEndpoints
         }
 
         await SendConfirmationEmailAsync(user, userManager, emailSender, linkFactory, cancellationToken);
-        return Results.Accepted(null, new RegistrationResponse(
-            email,
-            "Account created. Check your email to confirm the address before signing in."));
+        return RegistrationAccepted(email);
     }
+
+    private static IResult RegistrationAccepted(string email) =>
+        Results.Accepted(null, new RegistrationResponse(email, RegistrationMessage));
 
     private static async Task<IResult> Login(
         LoginRequest request,

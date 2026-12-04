@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using FinanceControl.Bff.Auth;
 using FinanceControl.Bff.Clients;
 using FinanceControl.Bff.Clients.Debt;
 using FinanceControl.Bff.Clients.Finance;
@@ -14,7 +15,9 @@ using FinanceControl.Bff.Contracts.Users;
 using FinanceControl.Bff.Notifications;
 using FinanceControl.Bff.Observability;
 using FinanceControl.Bff.Persistence;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.AspNetCore.WebUtilities;
@@ -23,6 +26,10 @@ namespace FinanceControl.Bff.Tests;
 
 public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffApplicationFactory>
 {
+    private const string RegistrationMessage =
+        "If a new account was created, check your email for confirmation instructions. " +
+        "If you already have an account, sign in or recover access.";
+
     private readonly BffApplicationFactory _factory = factory;
     private readonly HttpClient _client = factory.CreateClient();
 
@@ -522,6 +529,7 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         var registration = await response.Content.ReadFromJsonAsync<RegistrationResponse>();
         Assert.Equal(email, registration?.Email);
+        Assert.Equal(RegistrationMessage, registration?.Message);
         Assert.False(response.Headers.TryGetValues("Set-Cookie", out _));
 
         var blockedLogin = await _client.PostAsJsonAsync("/api/v1/auth/login", new
@@ -549,6 +557,72 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         });
         loginResponse.EnsureSuccessStatusCode();
         Assert.Contains("finance_control_refresh=", loginResponse.Headers.GetValues("Set-Cookie").Single());
+    }
+
+    [Fact]
+    public async Task Register_WithExistingEmail_ReturnsSameAcceptedResponseWithoutChangingAccountOrSession()
+    {
+        var email = $"existing-{Guid.NewGuid():N}@test.local";
+        var password = BffApplicationFactory.DemoPassword;
+        var firstResponse = await _client.PostAsJsonAsync("/api/v1/auth/register", new
+        {
+            displayName = "Original account",
+            email,
+            password
+        });
+
+        Assert.Equal(HttpStatusCode.Accepted, firstResponse.StatusCode);
+        Assert.Equal("application/json", firstResponse.Content.Headers.ContentType?.MediaType);
+        Assert.False(firstResponse.Headers.TryGetValues("Set-Cookie", out _));
+        var firstRegistration = await firstResponse.Content.ReadFromJsonAsync<RegistrationResponse>();
+        Assert.NotNull(firstRegistration);
+        Assert.Equal(email, firstRegistration.Email);
+        Assert.Equal(RegistrationMessage, firstRegistration.Message);
+
+        var emailSender = _factory.Services.GetRequiredService<TestEmailSender>();
+        var confirmationEmail = Assert.Single(emailSender.Messages.Where(message =>
+            message.RecipientAddress == email && message.Subject.Contains("Confirme", StringComparison.Ordinal)));
+        var (userId, token) = ExtractSecurityLink(confirmationEmail.HtmlBody);
+        var confirmation = await _client.PostAsJsonAsync("/api/v1/auth/confirm-email", new
+        {
+            userId,
+            token
+        });
+        Assert.Equal(HttpStatusCode.NoContent, confirmation.StatusCode);
+
+        var loginResponse = await _client.PostAsJsonAsync("/api/v1/auth/login", new
+        {
+            email,
+            password
+        });
+        Assert.Equal(HttpStatusCode.OK, loginResponse.StatusCode);
+        Assert.Contains("finance_control_refresh=", loginResponse.Headers.GetValues("Set-Cookie").Single());
+
+        var before = await CaptureRegistrationAccountStateAsync(email);
+        Assert.Single(before.Sessions);
+
+        var duplicateResponse = await _client.PostAsJsonAsync("/api/v1/auth/register", new
+        {
+            displayName = "Changed account name",
+            email,
+            password = "DifferentStrongPassword789!"
+        });
+
+        Assert.Equal(firstResponse.StatusCode, duplicateResponse.StatusCode);
+        Assert.Equal(firstResponse.Content.Headers.ContentType?.MediaType,
+            duplicateResponse.Content.Headers.ContentType?.MediaType);
+        Assert.Equal(firstResponse.Headers.Location, duplicateResponse.Headers.Location);
+        Assert.False(duplicateResponse.Headers.TryGetValues("Set-Cookie", out _));
+        var duplicateRegistration = await duplicateResponse.Content.ReadFromJsonAsync<RegistrationResponse>();
+        Assert.Equal(firstRegistration, duplicateRegistration);
+
+        var after = await CaptureRegistrationAccountStateAsync(email);
+        Assert.Equal(before.User, after.User);
+        Assert.Equal(before.Sessions, after.Sessions);
+        Assert.Single(emailSender.Messages.Where(message =>
+            message.RecipientAddress == email && message.Subject.Contains("Confirme", StringComparison.Ordinal)));
+        Assert.True(await VerifyExistingPasswordAsync(email, password));
+        Assert.False(await VerifyExistingPasswordAsync(email, "DifferentStrongPassword789!"));
     }
 
     [Fact]
@@ -1117,6 +1191,70 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         return Assert.IsType<string>(session?.AccessToken);
     }
 
+    private async Task<(RegistrationUserSnapshot User, RegistrationSessionSnapshot[] Sessions)>
+        CaptureRegistrationAccountStateAsync(string email)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var dbContext = scope.ServiceProvider.GetRequiredService<BffDbContext>();
+        var user = await userManager.FindByEmailAsync(email);
+        Assert.NotNull(user);
+
+        var matchingUsers = await dbContext.Users.AsNoTracking()
+            .CountAsync(candidate => candidate.NormalizedEmail == email.ToUpperInvariant());
+        Assert.Equal(1, matchingUsers);
+
+        var sessions = await dbContext.UserSessions.AsNoTracking()
+            .Where(session => session.UserId == user.Id)
+            .OrderBy(session => session.Id)
+            .Select(session => new RegistrationSessionSnapshot(
+                session.Id,
+                session.FamilyId,
+                session.UserId,
+                session.RefreshTokenHash,
+                session.CreatedAt,
+                session.LastUsedAt,
+                session.ExpiresAt,
+                session.RevokedAt,
+                session.ReplacedBySessionId,
+                session.DeviceName,
+                session.DeviceInstallationId,
+                session.IpAddress))
+            .ToArrayAsync();
+
+        return (new RegistrationUserSnapshot(
+            user.Id,
+            user.UserName,
+            user.NormalizedUserName,
+            user.Email,
+            user.NormalizedEmail,
+            user.EmailConfirmed,
+            user.PasswordHash,
+            user.SecurityStamp,
+            user.ConcurrencyStamp,
+            user.PhoneNumber,
+            user.PhoneNumberConfirmed,
+            user.TwoFactorEnabled,
+            user.LockoutEnd,
+            user.LockoutEnabled,
+            user.AccessFailedCount,
+            user.DisplayName,
+            user.ThemePreference,
+            user.EmailNotificationsEnabled,
+            user.PushNotificationsEnabled,
+            user.AvatarContentType,
+            user.AvatarUpdatedAt), sessions);
+    }
+
+    private async Task<bool> VerifyExistingPasswordAsync(string email, string password)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var user = await userManager.FindByEmailAsync(email);
+        Assert.NotNull(user);
+        return await userManager.CheckPasswordAsync(user, password);
+    }
+
     private static (Guid UserId, string Token) ExtractSecurityLink(string htmlBody)
     {
         var match = Regex.Match(htmlBody, "href=\"(?<link>[^\"]+)\"");
@@ -1125,6 +1263,43 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         var query = QueryHelpers.ParseQuery(link.Query);
         return (Guid.Parse(query["userId"].Single()!), query["token"].Single()!);
     }
+
+    private sealed record RegistrationUserSnapshot(
+        Guid Id,
+        string? UserName,
+        string? NormalizedUserName,
+        string? Email,
+        string? NormalizedEmail,
+        bool EmailConfirmed,
+        string? PasswordHash,
+        string? SecurityStamp,
+        string? ConcurrencyStamp,
+        string? PhoneNumber,
+        bool PhoneNumberConfirmed,
+        bool TwoFactorEnabled,
+        DateTimeOffset? LockoutEnd,
+        bool LockoutEnabled,
+        int AccessFailedCount,
+        string DisplayName,
+        ThemePreference ThemePreference,
+        bool EmailNotificationsEnabled,
+        bool PushNotificationsEnabled,
+        string? AvatarContentType,
+        DateTimeOffset? AvatarUpdatedAt);
+
+    private sealed record RegistrationSessionSnapshot(
+        Guid Id,
+        Guid FamilyId,
+        Guid UserId,
+        string RefreshTokenHash,
+        DateTimeOffset CreatedAt,
+        DateTimeOffset LastUsedAt,
+        DateTimeOffset ExpiresAt,
+        DateTimeOffset? RevokedAt,
+        Guid? ReplacedBySessionId,
+        string DeviceName,
+        string? DeviceInstallationId,
+        string? IpAddress);
 
     private sealed class FailingDebtServiceClient(DebtServiceFailure failure) : DebtServiceClientStub
     {

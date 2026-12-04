@@ -16,6 +16,8 @@
         "tags": [
           "Auth"
         ],
+        "summary": "Register an account",
+        "description": "Returns HTTP 202 with an identical response for new and already-registered email addresses. A confirmation email is sent only when a new account is created; existing accounts are not modified and do not receive another email. The response does not disclose account existence.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -47,8 +49,8 @@
               }
             }
           },
-          "409": {
-            "description": "Conflict",
+          "429": {
+            "description": "Too Many Requests",
             "content": {
               "application/problem\u002Bjson": {
                 "schema": {
