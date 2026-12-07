@@ -214,7 +214,167 @@ public static class NotificationEndpoints
             .Produces(StatusCodes.Status204NoContent)
             .ProducesValidationProblem();
 
+        var mobileDevices = notifications.MapGroup("/mobile-devices")
+            .WithTags("Mobile Push Devices");
+
+        mobileDevices.MapGet("/", async (
+                HttpContext context,
+                MobilePushDeviceService service,
+                CancellationToken cancellationToken) =>
+                Results.Ok(await service.GetAsync(
+                    AuthenticatedUser.GetId(context.User),
+                    cancellationToken)))
+            .WithName("GetMobilePushDevices")
+            .Produces<IReadOnlyList<MobilePushDeviceResponse>>();
+
+        mobileDevices.MapPost("/", async (
+                UpsertMobilePushDeviceRequest request,
+                HttpContext context,
+                MobilePushDeviceService service,
+                CancellationToken cancellationToken) =>
+            {
+                var errors = ValidateMobilePushDevice(request);
+                if (errors.Count > 0)
+                {
+                    return Results.ValidationProblem(errors);
+                }
+
+                return Results.Ok(await service.UpsertAsync(
+                    AuthenticatedUser.GetId(context.User),
+                    request,
+                    cancellationToken));
+            })
+            .WithName("UpsertMobilePushDevice")
+            .Produces<MobilePushDeviceResponse>()
+            .ProducesValidationProblem();
+
+        mobileDevices.MapDelete("/{installationId:guid}/{platform}", async (
+                Guid installationId,
+                string platform,
+                HttpContext context,
+                MobilePushDeviceService service,
+                CancellationToken cancellationToken) =>
+                await service.RemoveAsync(
+                    AuthenticatedUser.GetId(context.User),
+                    installationId.ToString("D"),
+                    platform,
+                    cancellationToken)
+                    ? Results.NoContent()
+                    : Results.NotFound())
+            .WithName("DeleteMobilePushDevice")
+            .Produces(StatusCodes.Status204NoContent)
+            .Produces(StatusCodes.Status404NotFound);
+
+        mobileDevices.MapPost("/test", async (
+                MobilePushTestRequest request,
+                HttpContext context,
+                MobilePushDeliveryService service,
+                CancellationToken cancellationToken) =>
+            {
+                var errors = ValidateMobilePushTest(request);
+                if (errors.Count > 0)
+                {
+                    return Results.ValidationProblem(errors);
+                }
+
+                var result = await service.SendToUserAsync(
+                    AuthenticatedUser.GetId(context.User),
+                    new MobilePushMessage(
+                        request.Title.Trim(),
+                        request.Body.Trim(),
+                        request.Route?.Trim(),
+                        null,
+                        "test"),
+                    cancellationToken);
+                return !result.Configured
+                    ? Results.Problem("Mobile Push is not configured.", statusCode: StatusCodes.Status503ServiceUnavailable)
+                    : Results.Ok(result);
+            })
+            .WithName("SendMobilePushTest")
+            .Produces<MobilePushSendResponse>()
+            .ProducesValidationProblem()
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+
         return group;
+    }
+
+    private static Dictionary<string, string[]> ValidateMobilePushTest(
+        MobilePushTestRequest request)
+    {
+        var errors = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(request.Title) || request.Title.Trim().Length > 120)
+        {
+            errors["title"] = ["Title is required and must contain at most 120 characters."];
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Body) || request.Body.Trim().Length > 500)
+        {
+            errors["body"] = ["Body is required and must contain at most 500 characters."];
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.Route) &&
+            (!request.Route.Trim().StartsWith('/') || request.Route.Trim().StartsWith("//")))
+        {
+            errors["route"] = ["Route must be an internal path."];
+        }
+
+        return errors;
+    }
+
+    private static Dictionary<string, string[]> ValidateMobilePushDevice(
+        UpsertMobilePushDeviceRequest request)
+    {
+        var errors = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+        var installationId = request.InstallationId?.Trim();
+        if (!Guid.TryParse(installationId, out _) || (installationId?.Length ?? int.MaxValue) > 64)
+        {
+            errors["installationId"] = ["Installation id must be a UUID with at most 64 characters."];
+        }
+
+        var platform = request.Platform?.Trim().ToLowerInvariant();
+        if (platform is not ("android" or "ios"))
+        {
+            errors["platform"] = ["Platform must be android or ios."];
+        }
+
+        var expoToken = request.ExpoPushToken?.Trim();
+        if (!IsValidExpoPushToken(expoToken))
+        {
+            errors["expoPushToken"] = ["A valid Expo push token with at most 200 characters is required."];
+        }
+
+        if (request.DeviceName?.Trim().Length > 120)
+        {
+            errors["deviceName"] = ["Device name must contain at most 120 characters."];
+        }
+
+        if (request.AppVersion?.Trim().Length > 40)
+        {
+            errors["appVersion"] = ["App version must contain at most 40 characters."];
+        }
+
+        return errors;
+    }
+
+    private static bool IsValidExpoPushToken(string? token)
+    {
+        if (string.IsNullOrWhiteSpace(token) || token.Length > 200 || !token.EndsWith(']'))
+        {
+            return false;
+        }
+
+        var prefix = token.StartsWith("ExponentPushToken[", StringComparison.Ordinal)
+            ? "ExponentPushToken["
+            : token.StartsWith("ExpoPushToken[", StringComparison.Ordinal)
+                ? "ExpoPushToken["
+                : null;
+        if (prefix is null || token.Length <= prefix.Length + 1)
+        {
+            return false;
+        }
+
+        var body = token[prefix.Length..^1];
+        return !string.IsNullOrWhiteSpace(body) && !body.Any(char.IsWhiteSpace);
     }
 
     private static Dictionary<string, string[]> ValidatePushSubscription(

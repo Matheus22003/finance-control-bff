@@ -8,6 +8,10 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Hosting;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using System.Net;
 
 namespace FinanceControl.Bff.Tests;
 
@@ -15,10 +19,36 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
 {
     public const string DemoEmail = "demo@test.local";
     public const string DemoPassword = "TestPassword123!";
+    private readonly string _environment;
+    private readonly bool _enableTestClientIpHeader;
+
+    public BffApplicationFactory()
+        : this("Testing")
+    {
+    }
+
+    internal BffApplicationFactory(
+        string environment,
+        bool enableTestClientIpHeader = false)
+    {
+        _environment = environment;
+        _enableTestClientIpHeader = enableTestClientIpHeader;
+    }
+
+    protected override IHost CreateHost(IHostBuilder builder)
+    {
+        var host = base.CreateHost(builder);
+        using var scope = host.Services.CreateScope();
+        scope.ServiceProvider.GetRequiredService<BffDatabaseInitializer>()
+            .InitializeAsync()
+            .GetAwaiter()
+            .GetResult();
+        return host;
+    }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
-        builder.UseEnvironment("Testing");
+        builder.UseEnvironment(_environment);
         builder.ConfigureAppConfiguration((_, configuration) =>
         {
             configuration.AddInMemoryCollection(new Dictionary<string, string?>
@@ -31,6 +61,7 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
                 ["DemoUser:Password"] = DemoPassword,
                 ["DemoUser:FriendEmail"] = "friend@test.local",
                 ["DemoUser:FriendPassword"] = DemoPassword,
+                ["Testing:SkipDatabaseInitialization"] = "true",
                 ["ConnectionStrings:BffDatabase"] = "Host=localhost;Database=bff_tests;Username=test;Password=test",
                 ["FinanceService:BaseUrl"] = "http://finance-service.test",
                 ["FinanceService:TimeoutSeconds"] = "2",
@@ -46,8 +77,14 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
         });
         builder.ConfigureServices(services =>
         {
+            if (_enableTestClientIpHeader)
+            {
+                services.AddTransient<IStartupFilter, TestClientIpStartupFilter>();
+            }
+
             var databaseName = $"bff-tests-{Guid.NewGuid()}";
             services.RemoveAll<DbContextOptions<BffDbContext>>();
+            services.RemoveAll<Microsoft.EntityFrameworkCore.Infrastructure.IDbContextOptionsConfiguration<BffDbContext>>();
             services.RemoveAll<BffDbContext>();
             services.AddDbContext<BffDbContext>(options =>
                 options.UseInMemoryDatabase(databaseName));
@@ -60,6 +97,25 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
             services.AddSingleton<IApplicationEmailSender>(provider =>
                 provider.GetRequiredService<TestEmailSender>());
         });
+    }
+
+    private sealed class TestClientIpStartupFilter : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            app.Use(async (context, nextMiddleware) =>
+            {
+                if (context.Request.Headers.TryGetValue("X-Test-Client-IP", out var value) &&
+                    IPAddress.TryParse(value.ToString(), out var address))
+                {
+                    context.Connection.RemoteIpAddress = address;
+                }
+
+                await nextMiddleware();
+            });
+
+            next(app);
+        };
     }
 
     private sealed class FakeFinanceServiceClient : FinanceServiceClientStub

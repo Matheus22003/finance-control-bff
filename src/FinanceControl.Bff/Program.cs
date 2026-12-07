@@ -45,16 +45,15 @@ builder.Services.AddExceptionHandler<FinanceServiceExceptionHandler>();
 builder.Services.AddExceptionHandler<DebtServiceExceptionHandler>();
 builder.Services.AddExceptionHandler<AiProviderExceptionHandler>();
 
-if (!builder.Environment.IsEnvironment("Testing"))
-{
-    var bffDatabaseConnection = builder.Configuration.GetConnectionString("BffDatabase")
-        ?? throw new InvalidOperationException("ConnectionStrings:BffDatabase must be configured.");
-    builder.Services.AddDbContext<BffDbContext>(options => options.UseNpgsql(bffDatabaseConnection));
-}
+var bffDatabaseConnection = builder.Configuration.GetConnectionString("BffDatabase")
+    ?? throw new InvalidOperationException("ConnectionStrings:BffDatabase must be configured.");
+builder.Services.AddDbContext<BffDbContext>(options => options.UseNpgsql(bffDatabaseConnection));
 builder.Services
     .AddIdentityCore<ApplicationUser>(options =>
     {
         options.User.RequireUniqueEmail = true;
+        // The username is the normalized email, so Identity accepts only characters allowed by that policy.
+        options.User.AllowedUserNameCharacters = EmailAddressPolicy.AllowedIdentityUserNameCharacters;
         options.Password.RequiredLength = 8;
         options.Password.RequireDigit = true;
         options.Password.RequireLowercase = true;
@@ -121,6 +120,13 @@ builder.Services
     .Bind(builder.Configuration.GetSection(WebPushOptions.SectionName))
     .Validate(options => !options.Enabled || options.IsConfigured,
         "Enabled WebPush requires a valid HTTPS/mailto Subject and a valid VAPID P-256 key pair.")
+    .ValidateOnStart();
+
+builder.Services
+    .AddOptions<MobilePushOptions>()
+    .Bind(builder.Configuration.GetSection(MobilePushOptions.SectionName))
+    .Validate(options => !options.Enabled || options.IsConfigured,
+        "Enabled MobilePush requires an HTTPS Expo API URL and a timeout between 1 and 60 seconds.")
     .ValidateOnStart();
 
 builder.Services
@@ -274,7 +280,13 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddScoped<NotificationService>();
 builder.Services.AddScoped<NotificationPreferenceService>();
 builder.Services.AddScoped<PushSubscriptionService>();
+builder.Services.AddScoped<MobilePushDeviceService>();
 builder.Services.AddScoped<NotificationDeliveryDispatcher>();
+builder.Services.AddScoped<MobilePushDeliveryService>();
+builder.Services.AddHttpClient(nameof(MobilePushDeliveryService), client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(60);
+});
 builder.Services.AddSingleton<WebPushClient>();
 builder.Services.AddScoped<BudgetAlertService>();
 builder.Services.AddScoped<GoalAlertService>();
@@ -342,7 +354,15 @@ builder.Services.AddRateLimiter(options =>
             "RateLimiting:AuthSensitivePermitLimit must be greater than zero.");
     }
 
-    var refreshPermitLimit = builder.Environment.IsEnvironment("Testing") ? 1_000 : 30;
+    var refreshPermitLimit = builder.Configuration.GetValue(
+        "RateLimiting:AuthRefreshPermitLimit",
+        builder.Environment.IsEnvironment("Testing") ? 1_000 : 30);
+    if (refreshPermitLimit < 1)
+    {
+        throw new InvalidOperationException(
+            "RateLimiting:AuthRefreshPermitLimit must be greater than zero.");
+    }
+
     var aiAnalysisPermitLimit = builder.Environment.IsEnvironment("Testing") ? 1_000 : 5;
     var aiQuestionPermitLimit = builder.Environment.IsEnvironment("Testing") ? 1_000 : 15;
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -420,8 +440,9 @@ builder.Services.Configure<ForwardedHeadersOptions>(options =>
 
 var app = builder.Build();
 
-await using (var scope = app.Services.CreateAsyncScope())
+if (!builder.Configuration.GetValue<bool>("Testing:SkipDatabaseInitialization"))
 {
+    await using var scope = app.Services.CreateAsyncScope();
     await scope.ServiceProvider.GetRequiredService<BffDatabaseInitializer>().InitializeAsync();
 }
 

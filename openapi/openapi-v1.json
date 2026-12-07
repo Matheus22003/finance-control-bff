@@ -16,6 +16,8 @@
         "tags": [
           "Auth"
         ],
+        "summary": "Register an account",
+        "description": "Registration accepts an ASCII dot-atom local part and an ASCII fully qualified DNS-style domain with at least two labels and a top-level domain of at least two letters or an xn-- punycode label. Whitespace, malformed labels, single-label domains, and known special-use top-level domains (arpa, example, internal, invalid, local, localhost, onion, test) are rejected before user lookup. DNS or mailbox existence is not checked. Password and Identity username validation run before the registration email lookup. Invalid passwords or usernames receive the same HTTP 400 validation fields for new and existing addresses; request-specific trace and correlation identifiers can differ. With a valid password and email, an existing address and a newly created account receive the same HTTP 202 response body. Confirmation delivery is awaited only for a newly created account. If delivery fails, the created account remains unconfirmed and the same generic HTTP 202 is returned; the user can use the resend-confirmation endpoint. A provider timeout after acceptance can make a later explicit resend deliver a duplicate. Existing accounts are unchanged and registration retries do not send duplicate email. Response timing is not guaranteed to be identical because creation waits for synchronous email delivery.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -47,8 +49,8 @@
               }
             }
           },
-          "409": {
-            "description": "Conflict",
+          "429": {
+            "description": "Too Many Requests",
             "content": {
               "application/problem\u002Bjson": {
                 "schema": {
@@ -112,6 +114,146 @@
               "application/problem\u002Bjson": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/mobile/login": {
+      "post": {
+        "tags": [
+          "Mobile Auth"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MobileLoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MobileSessionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/problem\u002Bjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpValidationProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/problem\u002Bjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/problem\u002Bjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/mobile/refresh": {
+      "post": {
+        "tags": [
+          "Mobile Auth"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MobileRefreshRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MobileSessionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/problem\u002Bjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpValidationProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/problem\u002Bjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/mobile/logout": {
+      "post": {
+        "tags": [
+          "Mobile Auth"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MobileRefreshRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/problem\u002Bjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpValidationProblemDetails"
                 }
               }
             }
@@ -185,6 +327,7 @@
         "tags": [
           "Auth"
         ],
+        "description": "The new address follows the same strict email policy as registration. The encoded token is cryptographically verified and bound to the user and normalized destination before checking whether another account uses that address. Invalid or expired tokens, a mismatched destination, and an occupied destination return the same generic HTTP 400 ProblemDetails. Rejected requests do not change account or session state. A valid token and free destination update email and username and revoke existing sessions.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -208,16 +351,6 @@
                 }
               }
             }
-          },
-          "409": {
-            "description": "Conflict",
-            "content": {
-              "application/problem\u002Bjson": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
-                }
-              }
-            }
           }
         }
       }
@@ -227,6 +360,7 @@
         "tags": [
           "Auth"
         ],
+        "description": "Returns HTTP 202 for valid addresses whether an unconfirmed account exists or not. Confirmation delivery is awaited for an existing unconfirmed account; a delivery failure is logged and the same generic HTTP 202 is returned. A later explicit resend can produce a duplicate if the provider accepted a message before reporting a failure.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -5569,6 +5703,7 @@
         "tags": [
           "Users"
         ],
+        "description": "The new address must use an ASCII dot-atom local part and an ASCII fully qualified DNS-style domain with at least two labels and a top-level domain of at least two letters or an xn-- punycode label. Whitespace, malformed labels, and known special-use top-level domains (arpa, example, internal, invalid, local, localhost, onion, test) are rejected before account lookup or email delivery. DNS or mailbox existence is not checked. Confirmation delivery is awaited before any account change; if sending fails, the account remains unchanged, although a provider timeout after accepting the message can make a retry deliver a duplicate.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -5595,6 +5730,16 @@
           },
           "409": {
             "description": "Conflict",
+            "content": {
+              "application/problem\u002Bjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
             "content": {
               "application/problem\u002Bjson": {
                 "schema": {
@@ -6811,6 +6956,172 @@
               "application/problem\u002Bjson": {
                 "schema": {
                   "$ref": "#/components/schemas/HttpValidationProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/notifications/mobile-devices": {
+      "get": {
+        "tags": [
+          "Mobile Push Devices"
+        ],
+        "operationId": "GetMobilePushDevices",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MobilePushDeviceResponse"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Mobile Push Devices"
+        ],
+        "operationId": "UpsertMobilePushDevice",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertMobilePushDeviceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MobilePushDeviceResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/problem\u002Bjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpValidationProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/notifications/mobile-devices/{installationId}/{platform}": {
+      "delete": {
+        "tags": [
+          "Mobile Push Devices"
+        ],
+        "operationId": "DeleteMobilePushDevice",
+        "parameters": [
+          {
+            "name": "installationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "platform",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "404": {
+            "description": "Not Found"
+          }
+        },
+        "security": [
+          {
+            "Bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/notifications/mobile-devices/test": {
+      "post": {
+        "tags": [
+          "Mobile Push Devices"
+        ],
+        "operationId": "SendMobilePushTest",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MobilePushTestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MobilePushSendResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/problem\u002Bjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpValidationProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/problem\u002Bjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
                 }
               }
             }
@@ -9048,6 +9359,188 @@
           }
         }
       },
+      "MobileLoginRequest": {
+        "required": [
+          "email",
+          "password",
+          "deviceInstallationId",
+          "deviceName",
+          "platform",
+          "appVersion"
+        ],
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          },
+          "deviceInstallationId": {
+            "type": "string"
+          },
+          "deviceName": {
+            "type": "string"
+          },
+          "platform": {
+            "type": "string"
+          },
+          "appVersion": {
+            "type": "string"
+          }
+        }
+      },
+      "MobilePushDeviceResponse": {
+        "required": [
+          "id",
+          "installationId",
+          "platform",
+          "deviceName",
+          "appVersion",
+          "createdAt",
+          "updatedAt"
+        ],
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "installationId": {
+            "type": "string"
+          },
+          "platform": {
+            "type": "string"
+          },
+          "deviceName": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "appVersion": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "MobilePushSendResponse": {
+        "required": [
+          "configured",
+          "deviceCount",
+          "acceptedCount",
+          "rejectedCount"
+        ],
+        "type": "object",
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "deviceCount": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "acceptedCount": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          },
+          "rejectedCount": {
+            "pattern": "^-?(?:0|[1-9]\\d*)$",
+            "type": [
+              "integer",
+              "string"
+            ],
+            "format": "int32"
+          }
+        }
+      },
+      "MobilePushTestRequest": {
+        "required": [
+          "title",
+          "body",
+          "route"
+        ],
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "route": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
+      },
+      "MobileRefreshRequest": {
+        "required": [
+          "refreshToken",
+          "deviceInstallationId"
+        ],
+        "type": "object",
+        "properties": {
+          "refreshToken": {
+            "type": "string"
+          },
+          "deviceInstallationId": {
+            "type": "string"
+          }
+        }
+      },
+      "MobileSessionResponse": {
+        "required": [
+          "accessToken",
+          "refreshToken",
+          "tokenType",
+          "expiresAt",
+          "deviceInstallationId",
+          "user"
+        ],
+        "type": "object",
+        "properties": {
+          "accessToken": {
+            "type": "string"
+          },
+          "refreshToken": {
+            "type": "string"
+          },
+          "tokenType": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "deviceInstallationId": {
+            "type": "string"
+          },
+          "user": {
+            "$ref": "#/components/schemas/AuthUserResponse"
+          }
+        }
+      },
       "MonthlyBudgetResponse": {
         "required": [
           "referenceMonth",
@@ -10677,6 +11170,39 @@
           }
         }
       },
+      "UpsertMobilePushDeviceRequest": {
+        "required": [
+          "installationId",
+          "platform",
+          "expoPushToken",
+          "deviceName",
+          "appVersion"
+        ],
+        "type": "object",
+        "properties": {
+          "installationId": {
+            "type": "string"
+          },
+          "platform": {
+            "type": "string"
+          },
+          "expoPushToken": {
+            "type": "string"
+          },
+          "deviceName": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "appVersion": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
+      },
       "UserDirectoryResponse": {
         "required": [
           "id",
@@ -10766,6 +11292,9 @@
       "name": "Auth"
     },
     {
+      "name": "Mobile Auth"
+    },
+    {
       "name": "Dashboard"
     },
     {
@@ -10794,6 +11323,9 @@
     },
     {
       "name": "Notifications"
+    },
+    {
+      "name": "Mobile Push Devices"
     }
   ]
 }
