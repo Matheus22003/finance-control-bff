@@ -277,6 +277,12 @@ builder.Services.AddAuthorizationBuilder()
 builder.Services.AddSignalR();
 builder.Services.AddSingleton<IUserIdProvider, NotificationUserIdProvider>();
 builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddScoped<ConfirmationEmailOutboxQueue>();
+builder.Services.AddScoped<ConfirmationEmailOutboxProcessor>();
+if (!builder.Environment.IsEnvironment("Testing"))
+{
+    builder.Services.AddHostedService<ConfirmationEmailOutboxWorker>();
+}
 builder.Services.AddScoped<NotificationService>();
 builder.Services.AddScoped<NotificationPreferenceService>();
 builder.Services.AddScoped<PushSubscriptionService>();
