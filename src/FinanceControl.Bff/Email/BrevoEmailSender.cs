@@ -37,6 +37,11 @@ public sealed class BrevoEmailSender(HttpClient httpClient, IOptions<EmailOption
         });
 
         using var response = await httpClient.SendAsync(request, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        if (!response.IsSuccessStatusCode)
+        {
+            throw EmailDeliveryException.FromHttpResponse(
+                response.StatusCode,
+                response.Headers.RetryAfter);
+        }
     }
 }
