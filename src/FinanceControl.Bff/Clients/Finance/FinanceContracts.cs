@@ -1,3 +1,5 @@
+using System.ComponentModel.DataAnnotations;
+
 namespace FinanceControl.Bff.Clients.Finance;
 
 public sealed record IncomeRequest(
@@ -63,6 +65,34 @@ public sealed record ExpenseResponse(
 {
     public Guid? RecurringTransactionId { get; init; }
 }
+
+public sealed record TransactionConversionRequest(
+    [property: RegularExpression("^(INCOME|EXPENSE)$")]
+    string SourceType,
+    [property: RegularExpression("^(INCOME|EXPENSE)$")]
+    string TargetType,
+    [property: Required]
+    [property: StringLength(200, MinimumLength = 1)]
+    string Description,
+    decimal Amount,
+    DateOnly TransactionDate,
+    [property: StringLength(50)]
+    string? Category);
+
+public sealed record TransactionConversionResponse(
+    Guid SourceId,
+    [property: RegularExpression("^(INCOME|EXPENSE)$")]
+    string SourceType,
+    Guid Id,
+    [property: RegularExpression("^(INCOME|EXPENSE)$")]
+    string Type,
+    string Description,
+    decimal Amount,
+    DateOnly TransactionDate,
+    string? Category,
+    Guid? RecurringTransactionId,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt);
 
 public sealed record RecurringTransactionRequest(
     string Kind,

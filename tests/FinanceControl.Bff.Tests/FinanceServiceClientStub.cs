@@ -120,6 +120,12 @@ internal abstract class FinanceServiceClientStub : IFinanceServiceClient
     public virtual Task DeleteExpenseAsync(Guid id, CancellationToken cancellationToken) =>
         throw new NotSupportedException();
 
+    public virtual Task<TransactionConversionResponse> ConvertTransactionAsync(
+        Guid id,
+        TransactionConversionRequest request,
+        CancellationToken cancellationToken) =>
+        throw new NotSupportedException();
+
     public virtual Task<IReadOnlyList<RecurringTransactionResponse>> GetRecurringTransactionsAsync(
         CancellationToken cancellationToken) =>
         throw new NotSupportedException();
