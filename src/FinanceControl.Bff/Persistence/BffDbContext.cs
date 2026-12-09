@@ -16,6 +16,8 @@ public sealed class BffDbContext(DbContextOptions<BffDbContext> options)
     public DbSet<UserPushSubscription> PushSubscriptions => Set<UserPushSubscription>();
     public DbSet<UserMobilePushDevice> MobilePushDevices => Set<UserMobilePushDevice>();
     public DbSet<UserSession> UserSessions => Set<UserSession>();
+    public DbSet<ConfirmationEmailOutboxMessage> ConfirmationEmailOutbox =>
+        Set<ConfirmationEmailOutboxMessage>();
 
     protected override void OnModelCreating(ModelBuilder builder)
     {
@@ -55,6 +57,27 @@ public sealed class BffDbContext(DbContextOptions<BffDbContext> options)
             session.HasIndex(candidate => candidate.RefreshTokenHash).IsUnique();
             session.HasIndex(candidate => new { candidate.UserId, candidate.ExpiresAt });
             session.HasOne(candidate => candidate.User)
+                .WithMany()
+                .HasForeignKey(candidate => candidate.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        builder.Entity<ConfirmationEmailOutboxMessage>(message =>
+        {
+            message.ToTable("auth_email_outbox");
+            message.HasKey(candidate => candidate.Id);
+            message.Property(candidate => candidate.Status)
+                .HasConversion<string>()
+                .HasMaxLength(24)
+                .IsRequired();
+            message.Property(candidate => candidate.LastErrorType).HasMaxLength(120);
+            message.Property(candidate => candidate.LeaseToken).IsConcurrencyToken();
+            message.HasIndex(candidate => new { candidate.Status, candidate.NextAttemptAt });
+            message.HasIndex(candidate => new { candidate.Status, candidate.LeaseExpiresAt });
+            message.HasIndex(candidate => candidate.UserId)
+                .IsUnique()
+                .HasFilter("\"IsActive\" = TRUE");
+            message.HasOne<ApplicationUser>()
                 .WithMany()
                 .HasForeignKey(candidate => candidate.UserId)
                 .OnDelete(DeleteBehavior.Cascade);

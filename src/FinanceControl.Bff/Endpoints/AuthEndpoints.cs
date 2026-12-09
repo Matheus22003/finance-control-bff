@@ -33,12 +33,10 @@ public static class AuthEndpoints
                 "passwords or usernames receive the same HTTP 400 validation fields for new and existing " +
                 "addresses; request-specific trace and correlation identifiers can differ. With a valid password " +
                 "and email, an existing address and a newly created account receive the same HTTP 202 response " +
-                "body. Confirmation delivery is awaited only for a newly created account. If delivery fails, the " +
-                "created account remains unconfirmed and the same generic HTTP 202 is returned; the user can use " +
-                "the resend-confirmation endpoint. A provider timeout after acceptance can make a later explicit " +
-                "resend deliver a duplicate. Existing accounts are unchanged and registration retries do not " +
-                "send duplicate email. Response timing is not guaranteed to be identical because creation waits " +
-                "for synchronous email delivery.")
+                "body. A newly created account and its confirmation-email request are persisted together. A " +
+                "background worker delivers the email and retries transient failures; registration does not wait " +
+                "for the provider. Existing accounts are unchanged and registration retries do not enqueue " +
+                "duplicate email.")
             .Produces<RegistrationResponse>(202).ProducesValidationProblem().ProducesProblem(429);
         group.MapPost("/auth/login", Login).AllowAnonymous().RequireRateLimiting("auth-sensitive").WithTags("Auth")
             .Produces<LoginResponse>().ProducesValidationProblem().ProducesProblem(401).ProducesProblem(403);
@@ -67,9 +65,8 @@ public static class AuthEndpoints
             .RequireRateLimiting("auth-sensitive").WithTags("Auth")
             .WithDescription(
                 "Returns HTTP 202 for valid addresses whether an unconfirmed account exists or not. Confirmation " +
-                "delivery is awaited for an existing unconfirmed account; a delivery failure is logged and the " +
-                "same generic HTTP 202 is returned. A later explicit resend can produce a duplicate if the " +
-                "provider accepted a message before reporting a failure.")
+                "email requests for existing unconfirmed accounts are persisted and delivered asynchronously. " +
+                "An active request is reused, and transient provider failures are retried by the background worker.")
             .Produces(202).ProducesValidationProblem();
         group.MapPost("/auth/forgot-password", ForgotPassword).AllowAnonymous()
             .RequireRateLimiting("auth-sensitive").WithTags("Auth")
@@ -90,9 +87,8 @@ public static class AuthEndpoints
     private static async Task<IResult> Register(
         RegisterRequest request,
         UserManager<ApplicationUser> userManager,
-        IApplicationEmailSender emailSender,
-        EmailLinkFactory linkFactory,
-        Microsoft.Extensions.Logging.ILoggerFactory loggerFactory,
+        BffDbContext dbContext,
+        ConfirmationEmailOutboxQueue emailOutboxQueue,
         CancellationToken cancellationToken)
     {
         var errors = ValidateRegistration(request);
@@ -139,6 +135,10 @@ public static class AuthEndpoints
             return RegistrationAccepted(email);
         }
 
+        await using var transaction = dbContext.Database.IsRelational()
+            ? await dbContext.Database.BeginTransactionAsync(cancellationToken)
+            : null;
+
         var result = await userManager.CreateAsync(user, request.Password);
         if (!result.Succeeded)
         {
@@ -153,8 +153,8 @@ public static class AuthEndpoints
             });
         }
 
-        await TrySendConfirmationEmailAsync(
-            user, userManager, emailSender, linkFactory, loggerFactory, cancellationToken);
+        await emailOutboxQueue.EnqueueAsync(user.Id, cancellationToken);
+        if (transaction is not null) await transaction.CommitAsync(cancellationToken);
         return RegistrationAccepted(email);
     }
 
@@ -404,9 +404,7 @@ public static class AuthEndpoints
     private static async Task<IResult> ResendConfirmation(
         EmailRequest request,
         UserManager<ApplicationUser> userManager,
-        IApplicationEmailSender emailSender,
-        EmailLinkFactory linkFactory,
-        Microsoft.Extensions.Logging.ILoggerFactory loggerFactory,
+        ConfirmationEmailOutboxQueue emailOutboxQueue,
         CancellationToken cancellationToken)
     {
         var errors = ValidateEmail(request.Email);
@@ -415,8 +413,7 @@ public static class AuthEndpoints
         var user = await userManager.FindByEmailAsync(request.Email.Trim());
         if (user is not null && !user.EmailConfirmed)
         {
-            await TrySendConfirmationEmailAsync(
-                user, userManager, emailSender, linkFactory, loggerFactory, cancellationToken);
+            await emailOutboxQueue.EnqueueAsync(user.Id, cancellationToken);
         }
 
         return Results.Accepted();
@@ -718,45 +715,6 @@ public static class AuthEndpoints
         {
             ["password"] = result.Errors.Select(error => error.Description).ToArray()
         });
-
-    private static async Task SendConfirmationEmailAsync(
-        ApplicationUser user,
-        UserManager<ApplicationUser> userManager,
-        IApplicationEmailSender emailSender,
-        EmailLinkFactory linkFactory,
-        CancellationToken cancellationToken)
-    {
-        var rawToken = await userManager.GenerateEmailConfirmationTokenAsync(user);
-        var token = EmailTokenCodec.Encode(rawToken);
-        var link = linkFactory.CreateConfirmationLink(user.Id, token);
-        await emailSender.SendAsync(
-            user.Email!,
-            user.DisplayName,
-            "Confirme seu e-mail | Finance Control",
-            AuthEmailTemplates.Confirmation(user.DisplayName, link),
-            cancellationToken);
-    }
-
-    private static async Task TrySendConfirmationEmailAsync(
-        ApplicationUser user,
-        UserManager<ApplicationUser> userManager,
-        IApplicationEmailSender emailSender,
-        EmailLinkFactory linkFactory,
-        Microsoft.Extensions.Logging.ILoggerFactory loggerFactory,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            await SendConfirmationEmailAsync(user, userManager, emailSender, linkFactory, cancellationToken);
-        }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
-        {
-            loggerFactory.CreateLogger(nameof(AuthEndpoints)).LogError(
-                "Email confirmation delivery failed for user {UserId} with exception type {ExceptionType}.",
-                user.Id,
-                exception.GetType().Name);
-        }
-    }
 
     private static async Task RevokeAllSessionsAsync(
         Guid userId,

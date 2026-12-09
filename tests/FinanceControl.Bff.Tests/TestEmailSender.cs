@@ -11,6 +11,8 @@ public sealed class TestEmailSender : IApplicationEmailSender
 
     public string? FailingRecipient { get; set; }
 
+    public Exception? FailureException { get; set; }
+
     public Task SendAsync(
         string recipientAddress,
         string recipientName,
@@ -20,7 +22,8 @@ public sealed class TestEmailSender : IApplicationEmailSender
     {
         if (string.Equals(FailingRecipient, recipientAddress, StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException("The test email sender is configured to fail for this recipient.");
+            throw FailureException ?? new InvalidOperationException(
+                "The test email sender is configured to fail for this recipient.");
         }
 
         _messages.Enqueue(new SentEmail(recipientAddress, recipientName, subject, htmlBody));

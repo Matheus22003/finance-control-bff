@@ -46,6 +46,20 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
         return host;
     }
 
+    public async Task<bool> ProcessNextConfirmationEmailAsync(
+        string email,
+        CancellationToken cancellationToken = default)
+    {
+        await using var scope = Services.CreateAsyncScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<BffDbContext>();
+        var user = await dbContext.Users.SingleOrDefaultAsync(candidate => candidate.Email == email,
+            cancellationToken);
+        if (user is null) return false;
+
+        var processor = scope.ServiceProvider.GetRequiredService<ConfirmationEmailOutboxProcessor>();
+        return await processor.ProcessNextAsync(cancellationToken, user.Id);
+    }
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment(_environment);

@@ -534,6 +534,12 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         Assert.Equal(email, registration?.Email);
         Assert.Equal(RegistrationMessage, registration?.Message);
         Assert.False(response.Headers.TryGetValues("Set-Cookie", out _));
+        Assert.DoesNotContain(
+            _factory.Services.GetRequiredService<TestEmailSender>().Messages,
+            message => message.RecipientAddress == email);
+        var queuedMessage = await GetConfirmationOutboxMessageAsync(email);
+        Assert.Equal(ConfirmationEmailOutboxStatus.Pending, queuedMessage.Status);
+        Assert.Equal(0, queuedMessage.AttemptCount);
 
         var blockedLogin = await _client.PostAsJsonAsync("/api/v1/auth/login", new
         {
@@ -543,6 +549,8 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         Assert.Equal(HttpStatusCode.Forbidden, blockedLogin.StatusCode);
 
         var emailSender = _factory.Services.GetRequiredService<TestEmailSender>();
+        Assert.DoesNotContain(emailSender.Messages, message => message.RecipientAddress == email);
+        Assert.True(await _factory.ProcessNextConfirmationEmailAsync(email));
         var confirmationEmail = Assert.Single(emailSender.Messages, message =>
             message.RecipientAddress == email && message.Subject.Contains("Confirme", StringComparison.Ordinal));
         var (userId, token) = ExtractSecurityLink(confirmationEmail.HtmlBody);
@@ -583,6 +591,7 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         Assert.Equal(RegistrationMessage, firstRegistration.Message);
 
         var emailSender = _factory.Services.GetRequiredService<TestEmailSender>();
+        Assert.True(await _factory.ProcessNextConfirmationEmailAsync(email));
         var confirmationEmail = Assert.Single(emailSender.Messages, message =>
             message.RecipientAddress == email && message.Subject.Contains("Confirme", StringComparison.Ordinal));
         var (userId, token) = ExtractSecurityLink(confirmationEmail.HtmlBody);
@@ -769,7 +778,7 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
     }
 
     [Fact]
-    public async Task Register_EmailSenderFailureKeepsGenericResponseAndSupportsResend()
+    public async Task Register_EmailSenderFailureIsRetriedFromTheOutboxAndResendIsIdempotent()
     {
         var email = $"sender-failure-{Guid.NewGuid():N}@example.com";
         var emailSender = _factory.Services.GetRequiredService<TestEmailSender>();
@@ -788,6 +797,19 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
             Assert.Equal(RegistrationMessage, firstRegistration?.Message);
             Assert.False(firstResponse.Headers.TryGetValues("Set-Cookie", out _));
             Assert.True(await RegistrationUserExistsAsync(email));
+            Assert.DoesNotContain(emailSender.Messages, message => message.RecipientAddress == email);
+
+            var queuedMessage = await GetConfirmationOutboxMessageAsync(email);
+            Assert.Equal(ConfirmationEmailOutboxStatus.Pending, queuedMessage.Status);
+            Assert.Equal(0, queuedMessage.AttemptCount);
+            Assert.True(await _factory.ProcessNextConfirmationEmailAsync(email));
+
+            var failedMessage = await GetConfirmationOutboxMessageAsync(email);
+            Assert.Equal(ConfirmationEmailOutboxStatus.Pending, failedMessage.Status);
+            Assert.Equal(1, failedMessage.AttemptCount);
+            Assert.Equal(nameof(InvalidOperationException), failedMessage.LastErrorType);
+            Assert.True(failedMessage.NextAttemptAt > DateTimeOffset.UtcNow);
+            Assert.DoesNotContain(emailSender.Messages, message => message.RecipientAddress == email);
 
             var afterCreation = await CaptureRegistrationAccountStateAsync(email);
             Assert.False(afterCreation.User.EmailConfirmed);
@@ -811,15 +833,71 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
             Assert.Equal(HttpStatusCode.Accepted, missingResend.StatusCode);
             Assert.Equal(await failedResend.Content.ReadAsStringAsync(),
                 await missingResend.Content.ReadAsStringAsync());
+            Assert.Single(await GetConfirmationOutboxMessagesAsync(email));
 
             emailSender.FailingRecipient = null;
-            var resend = await _client.PostAsJsonAsync("/api/v1/auth/resend-confirmation", new { email });
+            await MakeConfirmationOutboxMessageDueAsync(email);
+            Assert.True(await _factory.ProcessNextConfirmationEmailAsync(email));
+            Assert.Single(emailSender.Messages, message => message.RecipientAddress == email);
+            var deliveredMessage = await GetConfirmationOutboxMessageAsync(email);
+            Assert.Equal(ConfirmationEmailOutboxStatus.Delivered, deliveredMessage.Status);
+            Assert.Equal(2, deliveredMessage.AttemptCount);
+            Assert.False(deliveredMessage.IsActive);
+            Assert.NotNull(deliveredMessage.DeliveredAt);
+            Assert.False(await _factory.ProcessNextConfirmationEmailAsync(email));
+        }
+        finally
+        {
+            emailSender.FailingRecipient = null;
+        }
+    }
+
+    [Fact]
+    public async Task Register_PermanentEmailProviderFailureStopsRetryingAndCanBeResent()
+    {
+        var email = $"permanent-email-failure-{Guid.NewGuid():N}@example.com";
+        var emailSender = _factory.Services.GetRequiredService<TestEmailSender>();
+        emailSender.FailingRecipient = email;
+        emailSender.FailureException = new EmailDeliveryException(
+            "email_provider_http_401",
+            isTransient: false);
+
+        try
+        {
+            var registration = await _client.PostAsJsonAsync("/api/v1/auth/register", new
+            {
+                displayName = "Permanent provider failure",
+                email,
+                password = BffApplicationFactory.DemoPassword
+            });
+
+            Assert.Equal(HttpStatusCode.Accepted, registration.StatusCode);
+            Assert.True(await _factory.ProcessNextConfirmationEmailAsync(email));
+
+            var failedMessage = await GetConfirmationOutboxMessageAsync(email);
+            Assert.Equal(ConfirmationEmailOutboxStatus.Failed, failedMessage.Status);
+            Assert.Equal("email_provider_http_401", failedMessage.LastErrorType);
+            Assert.Equal(1, failedMessage.AttemptCount);
+            Assert.False(failedMessage.IsActive);
+            Assert.False(await _factory.ProcessNextConfirmationEmailAsync(email));
+
+            emailSender.FailingRecipient = null;
+            emailSender.FailureException = null;
+            var resend = await _client.PostAsJsonAsync(
+                "/api/v1/auth/resend-confirmation",
+                new { email });
             Assert.Equal(HttpStatusCode.Accepted, resend.StatusCode);
+
+            var messages = await GetConfirmationOutboxMessagesAsync(email);
+            Assert.Equal(2, messages.Count);
+            Assert.Single(messages, message => message.IsActive);
+            Assert.True(await _factory.ProcessNextConfirmationEmailAsync(email));
             Assert.Single(emailSender.Messages, message => message.RecipientAddress == email);
         }
         finally
         {
             emailSender.FailingRecipient = null;
+            emailSender.FailureException = null;
         }
     }
 
@@ -836,6 +914,7 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         Assert.Equal(HttpStatusCode.Accepted, register.StatusCode);
 
         var emailSender = _factory.Services.GetRequiredService<TestEmailSender>();
+        Assert.True(await _factory.ProcessNextConfirmationEmailAsync(email));
         var confirmationEmail = emailSender.Messages.Last(message =>
             message.RecipientAddress == email && message.Subject.Contains("Confirme", StringComparison.Ordinal));
         var confirmationLink = ExtractSecurityLink(confirmationEmail.HtmlBody);
@@ -886,6 +965,7 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         Assert.Equal(HttpStatusCode.Accepted, register.StatusCode);
 
         var emailSender = _factory.Services.GetRequiredService<TestEmailSender>();
+        Assert.True(await _factory.ProcessNextConfirmationEmailAsync(email));
         var confirmationEmail = emailSender.Messages.Last(message =>
             message.RecipientAddress == email && message.Subject.Contains("Confirme", StringComparison.Ordinal));
         var confirmationLink = ExtractSecurityLink(confirmationEmail.HtmlBody);
@@ -1558,6 +1638,40 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         return Assert.IsType<string>(login?.AccessToken);
     }
 
+    private async Task<ConfirmationEmailOutboxMessage> GetConfirmationOutboxMessageAsync(string email)
+    {
+        var messages = await GetConfirmationOutboxMessagesAsync(email);
+        return Assert.Single(messages);
+    }
+
+    private async Task<List<ConfirmationEmailOutboxMessage>> GetConfirmationOutboxMessagesAsync(string email)
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var dbContext = scope.ServiceProvider.GetRequiredService<BffDbContext>();
+        var user = await userManager.FindByEmailAsync(email);
+        var userId = user?.Id ?? throw new InvalidOperationException("Expected the registered test user.");
+
+        return await dbContext.ConfirmationEmailOutbox
+            .AsNoTracking()
+            .Where(message => message.UserId == userId)
+            .ToListAsync();
+    }
+
+    private async Task MakeConfirmationOutboxMessageDueAsync(string email)
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var dbContext = scope.ServiceProvider.GetRequiredService<BffDbContext>();
+        var user = await userManager.FindByEmailAsync(email);
+        var userId = user?.Id ?? throw new InvalidOperationException("Expected the registered test user.");
+        var message = await dbContext.ConfirmationEmailOutbox
+            .SingleAsync(candidate => candidate.UserId == userId);
+
+        message.NextAttemptAt = DateTimeOffset.UtcNow.AddSeconds(-1);
+        await dbContext.SaveChangesAsync();
+    }
+
     private async Task<string> RegisterConfirmAndLoginAsync(string email)
     {
         var register = await _client.PostAsJsonAsync("/api/v1/auth/register", new
@@ -1567,6 +1681,7 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
             password = BffApplicationFactory.DemoPassword
         });
         Assert.Equal(HttpStatusCode.Accepted, register.StatusCode);
+        Assert.True(await _factory.ProcessNextConfirmationEmailAsync(email));
         var emailSender = _factory.Services.GetRequiredService<TestEmailSender>();
         var confirmationEmail = emailSender.Messages.Last(message =>
             message.RecipientAddress == email && message.Subject.Contains("Confirme", StringComparison.Ordinal));

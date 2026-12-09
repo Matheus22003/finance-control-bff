@@ -17,7 +17,7 @@
           "Auth"
         ],
         "summary": "Register an account",
-        "description": "Registration accepts an ASCII dot-atom local part and an ASCII fully qualified DNS-style domain with at least two labels and a top-level domain of at least two letters or an xn-- punycode label. Whitespace, malformed labels, single-label domains, and known special-use top-level domains (arpa, example, internal, invalid, local, localhost, onion, test) are rejected before user lookup. DNS or mailbox existence is not checked. Password and Identity username validation run before the registration email lookup. Invalid passwords or usernames receive the same HTTP 400 validation fields for new and existing addresses; request-specific trace and correlation identifiers can differ. With a valid password and email, an existing address and a newly created account receive the same HTTP 202 response body. Confirmation delivery is awaited only for a newly created account. If delivery fails, the created account remains unconfirmed and the same generic HTTP 202 is returned; the user can use the resend-confirmation endpoint. A provider timeout after acceptance can make a later explicit resend deliver a duplicate. Existing accounts are unchanged and registration retries do not send duplicate email. Response timing is not guaranteed to be identical because creation waits for synchronous email delivery.",
+        "description": "Registration accepts an ASCII dot-atom local part and an ASCII fully qualified DNS-style domain with at least two labels and a top-level domain of at least two letters or an xn-- punycode label. Whitespace, malformed labels, single-label domains, and known special-use top-level domains (arpa, example, internal, invalid, local, localhost, onion, test) are rejected before user lookup. DNS or mailbox existence is not checked. Password and Identity username validation run before the registration email lookup. Invalid passwords or usernames receive the same HTTP 400 validation fields for new and existing addresses; request-specific trace and correlation identifiers can differ. With a valid password and email, an existing address and a newly created account receive the same HTTP 202 response body. A newly created account and its confirmation-email request are persisted together. A background worker delivers the email and retries transient failures; registration does not wait for the provider. Existing accounts are unchanged and registration retries do not enqueue duplicate email.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -360,7 +360,7 @@
         "tags": [
           "Auth"
         ],
-        "description": "Returns HTTP 202 for valid addresses whether an unconfirmed account exists or not. Confirmation delivery is awaited for an existing unconfirmed account; a delivery failure is logged and the same generic HTTP 202 is returned. A later explicit resend can produce a duplicate if the provider accepted a message before reporting a failure.",
+        "description": "Returns HTTP 202 for valid addresses whether an unconfirmed account exists or not. Confirmation email requests for existing unconfirmed accounts are persisted and delivered asynchronously. An active request is reused, and transient provider failures are retried by the background worker.",
         "requestBody": {
           "content": {
             "application/json": {

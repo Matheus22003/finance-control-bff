@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Text.Json;
 using FinanceControl.Bff.Email;
 using Microsoft.Extensions.Options;
@@ -43,8 +44,56 @@ public sealed class BrevoEmailSenderTests
         Assert.Equal("<strong>Confirm</strong>", payload.RootElement.GetProperty("htmlContent").GetString());
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized, false, "email_provider_http_401")]
+    [InlineData(HttpStatusCode.BadRequest, false, "email_provider_http_400")]
+    [InlineData(HttpStatusCode.TooManyRequests, true, "email_provider_http_429")]
+    [InlineData(HttpStatusCode.ServiceUnavailable, true, "email_provider_http_503")]
+    public async Task SendAsyncClassifiesProviderFailures(
+        HttpStatusCode statusCode,
+        bool expectedTransient,
+        string expectedFailureCode)
+    {
+        var handler = new RecordingHandler(statusCode, TimeSpan.FromMinutes(7));
+        using var httpClient = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("https://api.brevo.com/v3/")
+        };
+        var options = Options.Create(new EmailOptions
+        {
+            Provider = EmailOptions.BrevoProvider,
+            FromAddress = "no-reply@example.com",
+            FromName = "Finance Control",
+            ApiKey = "test-api-key",
+            FrontendBaseUrl = "https://finance-control.pages.dev"
+        });
+        var sender = new BrevoEmailSender(httpClient, options);
+
+        var exception = await Assert.ThrowsAsync<EmailDeliveryException>(() => sender.SendAsync(
+            "person@example.com",
+            "Person",
+            "Confirm your account",
+            "<strong>Confirm</strong>",
+            CancellationToken.None));
+
+        Assert.Equal(expectedTransient, exception.IsTransient);
+        Assert.Equal(expectedFailureCode, exception.FailureCode);
+        Assert.Equal(TimeSpan.FromMinutes(7), exception.RetryDelay);
+    }
+
     private sealed class RecordingHandler : HttpMessageHandler
     {
+        private readonly HttpStatusCode _statusCode;
+        private readonly TimeSpan? _retryAfter;
+
+        public RecordingHandler(
+            HttpStatusCode statusCode = HttpStatusCode.Created,
+            TimeSpan? retryAfter = null)
+        {
+            _statusCode = statusCode;
+            _retryAfter = retryAfter;
+        }
+
         public HttpMethod? Method { get; private set; }
         public Uri? RequestUri { get; private set; }
         public string? ApiKey { get; private set; }
@@ -59,10 +108,16 @@ public sealed class BrevoEmailSenderTests
             ApiKey = request.Headers.GetValues("api-key").Single();
             Body = await request.Content!.ReadAsStringAsync(cancellationToken);
 
-            return new HttpResponseMessage(HttpStatusCode.Created)
+            var response = new HttpResponseMessage(_statusCode)
             {
                 Content = new StringContent("{\"messageId\":\"test\"}")
             };
+            if (_retryAfter is { } retryAfter)
+            {
+                response.Headers.RetryAfter = new RetryConditionHeaderValue(retryAfter);
+            }
+
+            return response;
         }
     }
 }

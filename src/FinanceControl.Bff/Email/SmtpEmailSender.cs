@@ -28,19 +28,26 @@ public sealed class SmtpEmailSender(IOptions<EmailOptions> options) : IApplicati
         }.ToMessageBody();
 
         using var client = new SmtpClient();
-        await client.ConnectAsync(
-            _options.Host,
-            _options.Port,
-            ToSecureSocketOptions(_options.Security),
-            cancellationToken);
-
-        if (!string.IsNullOrWhiteSpace(_options.UserName))
+        try
         {
-            await client.AuthenticateAsync(_options.UserName, _options.Password, cancellationToken);
-        }
+            await client.ConnectAsync(
+                _options.Host,
+                _options.Port,
+                ToSecureSocketOptions(_options.Security),
+                cancellationToken);
 
-        await client.SendAsync(message, cancellationToken);
-        await client.DisconnectAsync(true, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(_options.UserName))
+            {
+                await client.AuthenticateAsync(_options.UserName, _options.Password, cancellationToken);
+            }
+
+            await client.SendAsync(message, cancellationToken);
+            await client.DisconnectAsync(true, cancellationToken);
+        }
+        catch (SmtpCommandException exception)
+        {
+            throw EmailDeliveryException.FromSmtpStatus((int)exception.StatusCode, exception);
+        }
     }
 
     private static SecureSocketOptions ToSecureSocketOptions(SmtpSecurityMode security) => security switch
