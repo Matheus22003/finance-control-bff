@@ -197,6 +197,23 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
                     DateTimeOffset.UtcNow,
                     DateTimeOffset.UtcNow)
             ]);
+
+        public override Task<TransactionConversionResponse> ConvertTransactionAsync(
+            Guid id,
+            TransactionConversionRequest request,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new TransactionConversionResponse(
+                id,
+                request.SourceType,
+                Guid.Parse("a9925880-c05a-41cc-ae2b-7f44931bc799"),
+                request.TargetType,
+                request.Description,
+                request.Amount,
+                request.TransactionDate,
+                request.Category,
+                null,
+                DateTimeOffset.UtcNow,
+                DateTimeOffset.UtcNow));
     }
 
     private sealed class FakeDebtServiceClient : DebtServiceClientStub

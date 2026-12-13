@@ -81,6 +81,42 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
     }
 
     [Fact]
+    public async Task TransactionConversion_RequiresJwtAndReturnsConvertedRecord()
+    {
+        var sourceId = Guid.Parse("907888b3-81cc-44aa-805f-a6b114acfc30");
+        var requestBody = new TransactionConversionRequest(
+            "INCOME",
+            "EXPENSE",
+            "Market",
+            175.90m,
+            new DateOnly(2026, 7, 31),
+            "FOOD");
+
+        var unauthorized = await _client.PostAsJsonAsync(
+            $"/api/v1/finance/transactions/{sourceId}/conversion",
+            requestBody);
+        Assert.Equal(HttpStatusCode.Unauthorized, unauthorized.StatusCode);
+
+        var token = await AuthenticateAsync(_client);
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"/api/v1/finance/transactions/{sourceId}/conversion")
+        {
+            Content = JsonContent.Create(requestBody)
+        };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        using var response = await _client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var conversion = await response.Content.ReadFromJsonAsync<TransactionConversionResponse>();
+        Assert.NotNull(conversion);
+        Assert.Equal(sourceId, conversion.SourceId);
+        Assert.Equal("INCOME", conversion.SourceType);
+        Assert.Equal("EXPENSE", conversion.Type);
+        Assert.Equal(requestBody.Category, conversion.Category);
+    }
+
+    [Fact]
     public async Task AiAnalysis_RequiresJwtAndReturnsSanitizedInsights()
     {
         var unauthorized = await _client.PostAsJsonAsync(

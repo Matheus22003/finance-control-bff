@@ -220,6 +220,53 @@ public sealed class FinanceServiceClientTests
     }
 
     [Fact]
+    public async Task ConvertTransactionAsync_ForwardsConversionAndDeserializesResponse()
+    {
+        var sourceId = Guid.Parse("907888b3-81cc-44aa-805f-a6b114acfc30");
+        var targetId = Guid.Parse("a9925880-c05a-41cc-ae2b-7f44931bc799");
+        var json = $$"""
+                    {
+                      "sourceId": "{{sourceId}}",
+                      "sourceType": "INCOME",
+                      "id": "{{targetId}}",
+                      "type": "EXPENSE",
+                      "description": "Market",
+                      "amount": 175.90,
+                      "transactionDate": "2026-07-31",
+                      "category": "FOOD",
+                      "recurringTransactionId": null,
+                      "createdAt": "2026-07-31T12:00:00Z",
+                      "updatedAt": "2026-07-31T12:00:00Z"
+                    }
+                    """;
+        var handler = new StubHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        });
+        var client = CreateClient(handler);
+        var request = new TransactionConversionRequest(
+            "INCOME",
+            "EXPENSE",
+            "Market",
+            175.90m,
+            new DateOnly(2026, 7, 31),
+            "FOOD");
+
+        var response = await client.ConvertTransactionAsync(sourceId, request, CancellationToken.None);
+
+        Assert.Equal(targetId, response.Id);
+        Assert.Equal("EXPENSE", response.Type);
+        Assert.Equal(HttpMethod.Post, handler.LastMethod);
+        Assert.Equal(
+            $"/api/v1/finance/transactions/{sourceId}/conversion",
+            handler.LastRequestUri?.AbsolutePath);
+        using var requestBody = JsonDocument.Parse(Assert.IsType<string>(handler.LastRequestBody));
+        Assert.Equal("INCOME", requestBody.RootElement.GetProperty("sourceType").GetString());
+        Assert.Equal("EXPENSE", requestBody.RootElement.GetProperty("targetType").GetString());
+        Assert.Equal("FOOD", requestBody.RootElement.GetProperty("category").GetString());
+    }
+
+    [Fact]
     public async Task CreateCategoryAsync_ForwardsNameAndDeserializesCategory()
     {
         const string json = """

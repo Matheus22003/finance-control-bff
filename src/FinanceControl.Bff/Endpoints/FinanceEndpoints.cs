@@ -266,6 +266,28 @@ public static class FinanceEndpoints
             .ProducesProblem(StatusCodes.Status503ServiceUnavailable)
             .ProducesProblem(StatusCodes.Status504GatewayTimeout);
 
+        finance.MapPost("/transactions/{id:guid}/conversion", async (
+                Guid id,
+                TransactionConversionRequest request,
+                IFinanceServiceClient client,
+                CancellationToken cancellationToken) =>
+                Results.Ok(await client.ConvertTransactionAsync(id, request, cancellationToken)))
+            .WithName("ConvertTransactionType")
+            .WithSummary("Convert an income to an expense or vice versa")
+            .WithDescription(
+                "Converts the existing transaction in one Finance Service database transaction. " +
+                "The successful response contains the new transaction ID. Amount must be at least " +
+                "0.01 with at most 17 integer digits and 2 decimal places. Set category for EXPENSE " +
+                "and send null for INCOME. Goal contribution snapshots and recurrence occurrence " +
+                "metadata are preserved.")
+            .Produces<TransactionConversionResponse>()
+            .ProducesValidationProblem()
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict)
+            .ProducesProblem(StatusCodes.Status502BadGateway)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable)
+            .ProducesProblem(StatusCodes.Status504GatewayTimeout);
+
         finance.MapGet("/recurring-transactions", async (
                 IFinanceServiceClient client,
                 CancellationToken cancellationToken) =>

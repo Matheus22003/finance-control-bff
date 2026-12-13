@@ -77,6 +77,11 @@ public interface IFinanceServiceClient
 
     Task DeleteExpenseAsync(Guid id, CancellationToken cancellationToken);
 
+    Task<TransactionConversionResponse> ConvertTransactionAsync(
+        Guid id,
+        TransactionConversionRequest request,
+        CancellationToken cancellationToken);
+
     Task<IReadOnlyList<RecurringTransactionResponse>> GetRecurringTransactionsAsync(
         CancellationToken cancellationToken);
 

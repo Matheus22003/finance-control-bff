@@ -188,6 +188,16 @@ public sealed class FinanceServiceClient(HttpClient httpClient) : IFinanceServic
             $"{FinanceBasePath}/expenses/{id}",
             cancellationToken);
 
+    public Task<TransactionConversionResponse> ConvertTransactionAsync(
+        Guid id,
+        TransactionConversionRequest request,
+        CancellationToken cancellationToken) =>
+        SendForJsonAsync<TransactionConversionResponse>(
+            HttpMethod.Post,
+            $"{FinanceBasePath}/transactions/{id}/conversion",
+            request,
+            cancellationToken);
+
     public Task<IReadOnlyList<RecurringTransactionResponse>> GetRecurringTransactionsAsync(
         CancellationToken cancellationToken) =>
         SendForJsonAsync<IReadOnlyList<RecurringTransactionResponse>>(
