@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - develop
+      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -39,6 +40,9 @@ jobs:
               echo "ghcr.io/${repository}:${GITHUB_REF_NAME#v}"
             elif [[ "${GITHUB_REF_TYPE}" == "branch" && "${GITHUB_REF_NAME}" == "develop" ]]; then
               echo "ghcr.io/${repository}:develop"
+              echo "ghcr.io/${repository}:sha-${GITHUB_SHA::12}"
+            elif [[ "${GITHUB_REF_TYPE}" == "branch" && "${GITHUB_REF_NAME}" == "main" ]]; then
+              echo "ghcr.io/${repository}:main"
               echo "ghcr.io/${repository}:sha-${GITHUB_SHA::12}"
             else
               echo "ghcr.io/${repository}:manual-${GITHUB_SHA::12}"
