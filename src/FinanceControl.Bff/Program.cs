@@ -54,11 +54,11 @@ builder.Services
         options.User.RequireUniqueEmail = true;
         // The username is the normalized email, so Identity accepts only characters allowed by that policy.
         options.User.AllowedUserNameCharacters = EmailAddressPolicy.AllowedIdentityUserNameCharacters;
-        options.Password.RequiredLength = 8;
-        options.Password.RequireDigit = true;
-        options.Password.RequireLowercase = true;
-        options.Password.RequireUppercase = true;
-        options.Password.RequireNonAlphanumeric = true;
+        options.Password.RequiredLength = [redacted];
+        options.Password.RequireDigit = [redacted];
+        options.Password.RequireLowercase = [redacted];
+        options.Password.RequireUppercase = [redacted];
+        options.Password.RequireNonAlphanumeric = [redacted];
     })
     .AddRoles<Microsoft.AspNetCore.Identity.IdentityRole<Guid>>()
     .AddEntityFrameworkStores<BffDbContext>()
@@ -68,7 +68,7 @@ builder.Services.AddScoped<BffDatabaseInitializer>();
 
 builder.Services.Configure<Microsoft.AspNetCore.Identity.DataProtectionTokenProviderOptions>(options =>
 {
-    options.TokenLifespan = TimeSpan.FromHours(2);
+    options.TokenLifespan = [redacted]);
 });
 
 var dataProtection = builder.Services.AddDataProtection()
@@ -226,14 +226,14 @@ builder.Services
     {
         var jwtOptions = jwtOptionsAccessor.Value;
         options.MapInboundClaims = false;
-        options.TokenValidationParameters = new TokenValidationParameters
+        options.TokenValidationParameters = [redacted] TokenValidationParameters
         {
             ValidateIssuer = true,
             ValidIssuer = jwtOptions.Issuer,
             ValidateAudience = true,
             ValidAudience = jwtOptions.Audience,
-            ValidateIssuerSigningKey = true,
-            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtOptions.Key)),
+            ValidateIssuerSigningKey = [redacted],
+            IssuerSigningKey = [redacted] SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtOptions.Key)),
             ValidateLifetime = true,
             ClockSkew = TimeSpan.FromMinutes(1),
             NameClaimType = "email"
@@ -242,12 +242,12 @@ builder.Services
         {
             OnMessageReceived = context =>
             {
-                var accessToken = context.Request.Query["access_token"];
+                var accessToken = [redacted]];
                 if (!string.IsNullOrWhiteSpace(accessToken) &&
                     context.HttpContext.Request.Path.StartsWithSegments(
                         "/api/v1/notifications/hub"))
                 {
-                    context.Token = accessToken;
+                    context.Token = [redacted];
                 }
 
                 return Task.CompletedTask;
@@ -513,7 +513,11 @@ apiV1.MapReportEndpoints();
 apiV1.MapUserEndpoints();
 apiV1.MapSocialEndpoints();
 apiV1.MapNotificationEndpoints();
-apiV1.MapHub<NotificationHub>("/notifications/hub")
+apiV1.MapHub<NotificationHub>("/notifications/hub", options =>
+    {
+        // Finish idle HTTP polls before the public proxy's 60-second request limit.
+        options.LongPolling.PollTimeout = TimeSpan.FromSeconds(25);
+    })
     .RequireCors("notification-hub")
     .RequireAuthorization();
 
