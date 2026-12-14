@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  DOTNET_VERSION: 10.0.301
+  DOTNET_VERSION: 10.0.405
 
 jobs:
   test-and-build:

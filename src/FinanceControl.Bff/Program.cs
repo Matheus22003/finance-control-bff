@@ -513,7 +513,11 @@ apiV1.MapReportEndpoints();
 apiV1.MapUserEndpoints();
 apiV1.MapSocialEndpoints();
 apiV1.MapNotificationEndpoints();
-apiV1.MapHub<NotificationHub>("/notifications/hub")
+apiV1.MapHub<NotificationHub>("/notifications/hub", options =>
+    {
+        // Finish idle HTTP polls before the public proxy's 60-second request limit.
+        options.LongPolling.PollTimeout = TimeSpan.FromSeconds(25);
+    })
     .RequireCors("notification-hub")
     .RequireAuthorization();
 
