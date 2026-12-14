@@ -1,28 +1,44 @@
 # Finance Control - BFF
 
-Backend for Frontend responsável pela autenticação, segurança, fachadas CRUD e agregação dos serviços Finance e Debt. O frontend Angular acessa somente este serviço.
+**English** | [Português (Brasil)](README.pt-BR.md)
 
-## Posição na arquitetura
+Backend for Frontend responsible for authentication, security, CRUD facades and aggregation of the Finance and Debt services. The Angular frontend accesses only this service.
 
-O BFF é a única API pública consumida pelo frontend web e pelo app mobile. Ele
-valida a sessão, aplica autorização, agrega os domínios e encaminha chamadas
-internas para Finance Service e Debt Service. Clientes nunca acessam os
-microserviços diretamente.
+## Place in the architecture
 
-### Mapa do projeto
+The BFF is the only public API consumed by the web frontend and mobile app. It
+validates sessions, applies authorization, aggregates domains and forwards internal
+calls to Finance Service and Debt Service. Clients never access microservices directly.
 
-| Repositório | Papel |
+### Project map
+
+| Repository | Role |
 |---|---|
-| [`finance-control-frontend`](https://github.com/Matheus22003/finance-control-frontend) | Cliente web Angular |
-| [`finance-control-mobile`](https://github.com/Matheus22003/finance-control-mobile) | Cliente nativo Expo |
-| `finance-control-bff` | API pública e gateway |
-| [`finance-control-finance-service`](https://github.com/Matheus22003/finance-control-finance-service) | Receitas, despesas e planejamento |
-| [`finance-control-debt-service`](https://github.com/Matheus22003/finance-control-debt-service) | Pessoas, grupos e dívidas |
-| [`finance-control-infra`](https://github.com/Matheus22003/finance-control-infra) | Ambiente integrado e deploy |
-| [`finance-control-docs`](https://github.com/Matheus22003/finance-control-docs) | Contratos e operação |
+| [`finance-control-frontend`](https://github.com/Matheus22003/finance-control-frontend) | Angular web client |
+| [`finance-control-mobile`](https://github.com/Matheus22003/finance-control-mobile) | Native Expo client |
+| `finance-control-bff` | Public API and gateway |
+| [`finance-control-finance-service`](https://github.com/Matheus22003/finance-control-finance-service) | Income, expenses and planning |
+| [`finance-control-debt-service`](https://github.com/Matheus22003/finance-control-debt-service) | People, groups and debts |
+| [`finance-control-infra`](https://github.com/Matheus22003/finance-control-infra) | Integrated environment and deployment |
+| [`finance-control-docs`](https://github.com/Matheus22003/finance-control-docs) | Contracts and operations |
 
-Contratos públicos versionados ficam em `openapi/openapi-v1.json`; mudanças de
-contrato devem ser avaliadas junto dos clientes e dos dois serviços de domínio.
+Versioned public contracts live in `openapi/openapi-v1.json`; contract changes
+must be assessed together with clients and both domain services.
+
+```mermaid
+flowchart LR
+    Web[Web frontend] -->|HTTPS /api/v1| BFF[BFF: authentication and public API]
+    Mobile[Mobile app] -->|HTTPS /api/v1| BFF
+    BFF -->|Internal HTTP| Finance[Finance Service]
+    BFF -->|Internal HTTP| Debt[Debt Service]
+    BFF --> BffDb[(BFF database)]
+    Finance --> FinanceDb[(Finance database)]
+    Debt --> DebtDb[(Debt database)]
+```
+
+All three databases use PostgreSQL. Each service accesses only its own database.
+The BFF derives `X-Finance-Control-User-Id` from the authenticated user for internal
+calls; this header does not replace authentication at the public boundary.
 
 ## Stack
 
@@ -30,68 +46,74 @@ contrato devem ser avaliadas junto dos clientes e dos dois serviços de domínio
 - Minimal APIs
 - JWT Bearer
 - Typed `HttpClient`
-- SignalR autenticado por JWT
-- OpenAPI nativo 3.1
-- Scalar e Swagger UI
+- SignalR authenticated with JWT
+- Native OpenAPI 3.1
+- Scalar and Swagger UI
 - ProblemDetails (RFC 7807)
-- SMTP local e Brevo API HTTPS no staging
+- Local SMTP and the Brevo HTTPS API for staging
 
-## Endpoints públicos
+## Public endpoints
 
-| Método | Caminho | Descrição |
+| Method | Path | Description |
 |---|---|---|
-| `GET` | `/health` | Estado da aplicação |
-| `POST` | `/api/v1/auth/register` | Cria uma conta e envia a confirmação por e-mail |
-| `POST` | `/api/v1/auth/login` | Autentica e cria uma sessão por dispositivo |
-| `POST` | `/api/v1/auth/refresh` | Rotaciona o refresh token em cookie HttpOnly |
-| `POST` | `/api/v1/auth/confirm-email` | Confirma o e-mail usando um token temporário |
-| `POST` | `/api/v1/auth/resend-confirmation` | Reenvia a confirmação sem revelar contas existentes |
-| `POST` | `/api/v1/auth/forgot-password` | Envia o link de recuperação com resposta neutra |
-| `POST` | `/api/v1/auth/reset-password` | Redefine a senha e revoga todas as sessões |
+| `GET` | `/health` | Application status |
+| `POST` | `/api/v1/auth/register` | Creates an account and sends email confirmation |
+| `POST` | `/api/v1/auth/login` | Authenticates and creates a session per device |
+| `POST` | `/api/v1/auth/refresh` | Rotates the refresh token in an HttpOnly cookie |
+| `POST` | `/api/v1/auth/confirm-email` | Confirms email using a temporary token |
+| `POST` | `/api/v1/auth/resend-confirmation` | Resends confirmation without revealing existing accounts |
+| `POST` | `/api/v1/auth/forgot-password` | Sends a recovery link with a neutral response |
+| `POST` | `/api/v1/auth/reset-password` | Resets the password and revokes all sessions |
+| `POST` | `/api/v1/auth/confirm-email-change` | Confirms an email change |
+| `POST` | `/api/v1/auth/mobile/login` | Authenticates the mobile app and creates a session per installation |
+| `POST` | `/api/v1/auth/mobile/refresh` | Rotates the mobile refresh token supplied in the body |
+| `POST` | `/api/v1/auth/mobile/logout` | Revokes the session identified by the mobile refresh token |
 
-Todos os demais endpoints exigem JWT.
+These routes do not require JWT, but validate the credentials or tokens for their
+respective flows. Business routes require JWT Bearer. Web uses a refresh token in
+an HttpOnly cookie; mobile uses an opaque refresh token in the body, bound to the installation.
 
-## Endpoints protegidos
+## Protected endpoints
 
-| Grupo | Caminhos |
+| Group | Paths |
 |---|---|
 | Dashboard | `GET /api/v1/dashboard` |
-| Finance | resumo, tendência, projeção de caixa, metas com aportes manuais ou vinculados ao saldo disponível de receitas, detalhamento da distribuição de cada receita, categorias padrão e personalizadas, filtros, CRUD de receitas/despesas, recorrências e orçamento mensal em `/api/v1/finance` |
-| Pessoas | CRUD em `/api/v1/people` |
-| Dívidas | resumo, CRUD, pagamentos, histórico e registro/confirmação do plano simplificado em `/api/v1/debts` |
-| Notificações | caixa persistente, preferências por evento/canal, dispositivos Web Push, sincronização, leitura e contagem em `/api/v1/notifications`; hub em `/api/v1/notifications/hub` |
-| Segurança | troca de senha em `POST /api/v1/auth/change-password` e gestão em `/api/v1/auth/sessions` |
+| Finance | Summary, trends, cash flow projections, goals with manual contributions or contributions linked to available income, allocation details per income, default and custom categories, filters, income/expense CRUD, recurring transactions and monthly budgets under `/api/v1/finance` |
+| People | CRUD under `/api/v1/people` |
+| Debts | Summary, CRUD, payments, history and registration/confirmation of simplified settlement plans under `/api/v1/debts` |
+| Notifications | Persistent inbox, preferences per event/channel, Web Push devices, synchronization, reading and counts under `/api/v1/notifications`; hub at `/api/v1/notifications/hub` |
+| Security | Password change at `POST /api/v1/auth/change-password` and management under `/api/v1/auth/sessions` |
+| Social | Friendships under `/api/v1/friends` and groups under `/api/v1/groups` |
+| Reports | History and CSV under `/api/v1/reports` |
 
-Na área de conta, `/api/v1/users/me` oferece perfil, preferências, avatar, troca de e-mail, exportação e exclusão.
+For accounts, `/api/v1/users/me` provides profile, preferences, avatar, email change, export and deletion.
 
-A exclusão exige senha e a confirmação literal `EXCLUIR`. O BFF consulta pendências no Debt Service, remove dados privados nos serviços de domínio e apaga a identidade por último. Dívidas abertas, pagamentos pendentes, planos simplificados ativos e grupos administrados bloqueiam a operação.
+Deletion requires a password and the literal confirmation `EXCLUIR`. The BFF checks outstanding obligations with Debt Service, removes private data from domain services and deletes the identity last. Open debts, pending payments, active simplified plans and administered groups block deletion.
 
-O arquivo [FinanceControl.Bff.http](src/FinanceControl.Bff/FinanceControl.Bff.http) contém exemplos completos de todas as operações.
+See the examples in [FinanceControl.Bff.http](src/FinanceControl.Bff/FinanceControl.Bff.http), the [versioned OpenAPI contract](openapi/openapi-v1.json) and [endpoints](src/FinanceControl.Bff/Endpoints) for payload and response details.
 
-Em `Development`, a especificação `/openapi/v1.json`, o Scalar em `/scalar/v1` e o Swagger UI em `/swagger` também exigem JWT. Além do health, somente os endpoints de entrada, confirmação e recuperação listados acima são públicos; troca de senha, logout e sessões exigem JWT.
+In `Development`, the `/openapi/v1.json` specification, Scalar at `/scalar/v1` and Swagger UI at `/swagger` also require JWT. Outside Development/Testing, the runtime specification is not mapped; visual interfaces exist only in Development. Web logout, password changes and session management require JWT.
 
-## Notificações em tempo real
+## Real-time notifications
 
-O BFF persiste notificações direcionadas aos usuários envolvidos em amizades, grupos, dívidas, pagamentos e liquidações simplificadas. Alterações de despesa ou orçamento geram alertas ao cruzar 80% ou 100% do limite mensal da categoria. Metas geram alertas quando são concluídas, ficam a até 30 dias do prazo ou vencem sem atingir o valor esperado. Depois da persistência, o hub SignalR envia `notificationReceived` apenas às conexões autenticadas daquele usuário.
+The BFF persists notifications for users involved in friendships, groups, debts, payments and simplified settlements. Expense or budget changes generate alerts when crossing 80% or 100% of the monthly category limit. Goals generate alerts when completed, within 30 days of their deadline, or overdue without reaching their target. After persistence, the SignalR hub sends `notificationReceived` only to that user's authenticated connections.
 
-`POST /api/v1/notifications/sync` reavalia orçamento e metas no estado atual. Cada regra usa uma chave persistente de deduplicação, portanto abrir o site, reconectar o SignalR ou colocar um futuro aplicativo em primeiro plano não repete um alerta já emitido para o mesmo evento.
+`POST /api/v1/notifications/sync` reevaluates budgets and goals against the current state. Each rule uses a persistent deduplication key, so opening the site, reconnecting SignalR or bringing the app to the foreground does not repeat an alert already emitted for the same event.
 
-O evento em tempo real é um aviso de mudança; os clientes sempre consultam novamente os endpoints REST protegidos para obter o estado oficial. Essa combinação entre sincronização REST e entrega SignalR pode ser reutilizada por clientes web e mobile. O token do hub é aceito pela query string somente no caminho restrito `/api/v1/notifications/hub`, conforme a limitação dos transportes WebSocket/SSE no navegador.
+The real-time event signals a change; clients always query protected REST endpoints again for the authoritative state. This combination of REST synchronization and SignalR delivery supports web and mobile clients. The hub token is accepted in the query string only under `/api/v1/notifications/hub`, accommodating browser WebSocket/SSE transport limitations.
 
-Cada um dos 24 tipos de evento possui preferências independentes para caixa do
-aplicativo, Web Push e e-mail. A caixa começa habilitada, Push respeita também o
-interruptor global da conta e e-mail granular começa desabilitado para evitar
-mensagens inesperadas. As preferências ficam em
-`notification_preferences`; as inscrições de navegador ficam em
-`push_subscriptions`, sempre vinculadas ao usuário autenticado.
+Each of the 24 event types has independent preferences for the application inbox,
+Web Push and email. The inbox starts enabled, Push also respects the global account
+switch, and granular email starts disabled to avoid unexpected messages.
+Preferences live in `notification_preferences`; browser subscriptions live in
+`push_subscriptions`, always linked to the authenticated user.
 
-Os endpoints protegidos `GET/PUT /api/v1/notifications/preferences` gerenciam a
-matriz de canais. `GET/POST/DELETE /api/v1/notifications/push/subscriptions`
-gerenciam dispositivos sem devolver endpoint ou chaves privadas ao cliente. O
-BFF usa `WebPush` `1.0.13` e remove automaticamente inscrições expiradas quando
-o provedor responde `404` ou `410`.
+Protected `GET/PUT /api/v1/notifications/preferences` endpoints manage the channel
+matrix. `GET/POST/DELETE /api/v1/notifications/push/subscriptions` manage devices
+without returning endpoints or private keys to the client. The BFF uses `WebPush`
+`1.0.13` and automatically removes expired subscriptions on provider responses `404` or `410`.
 
-Para ativar Web Push em produção, configure um único par VAPID por ambiente:
+To enable Web Push in production, configure one VAPID key pair per environment:
 
 ```text
 WebPush__Enabled=true
@@ -100,36 +122,40 @@ WebPush__PublicKey=sua-chave-publica-vapid
 WebPush__PrivateKey=sua-chave-privada-vapid
 ```
 
-Somente a chave pública é entregue ao Angular. A chave privada permanece no
-BFF e não deve ser registrada no Git. Um futuro cliente iOS/Android pode
-reutilizar as mesmas preferências e eventos; apenas o adaptador de dispositivo
-será ampliado para APNs/FCM.
+Only the public key is delivered to clients. The private key stays in the BFF
+and must not be committed to Git.
 
-## Observabilidade
+Mobile has separate registration at `GET/POST /api/v1/notifications/mobile-devices`,
+removal at `DELETE /api/v1/notifications/mobile-devices/{installationId}/{platform}`
+and an authenticated test at `POST /api/v1/notifications/mobile-devices/test`.
+The Expo sender is controlled by `MobilePush__Enabled` (default `false`); the
+presence of code does not establish provider configuration or delivery to a physical device.
 
-Cada requisição recebe um UUID no header `X-Correlation-ID`. O BFF preserva um
-valor válido enviado pelo cliente ou gera um novo, devolve-o na resposta e o
-propaga ao Finance Service e ao Debt Service. Os logs são emitidos em JSON com o
-ID de correlação, método, caminho, status HTTP e duração. Respostas ProblemDetails
-incluem `correlationId` e `traceId`, permitindo relacionar o erro aos três serviços
-sem registrar tokens, payloads ou parâmetros sensíveis.
+## Observability
 
-## Integrações com Finance e Debt
+Each request receives a UUID in `X-Correlation-ID`. The BFF preserves a valid
+client value or generates a new one, returns it in the response and propagates
+it to Finance Service and Debt Service. JSON logs include correlation ID, method,
+path, HTTP status and duration. ProblemDetails responses include `correlationId`
+and `traceId`, connecting errors across the three services without logging tokens,
+payloads or sensitive parameters.
 
-### Análise financeira e de dívidas
+## Finance and Debt integrations
 
-`POST /api/v1/ai/analyze` é protegido por JWT e limitado a cinco solicitações por usuário a cada cinco minutos fora do ambiente de testes. O body aceita `month` no formato `yyyy-MM`.
+### Financial and debt analysis
 
-`POST /api/v1/ai/ask` recebe uma pergunta de 3 a 500 caracteres sobre receitas, despesas e dívidas. O chat não é persistido e cada pergunta é respondida de forma independente com o estado atual dos serviços. A rota permite até 15 perguntas por usuário a cada cinco minutos fora dos testes.
+`POST /api/v1/ai/analyze` requires JWT and is limited to five requests per user every five minutes outside the test environment. Its body accepts `month` in `yyyy-MM` format.
 
-O BFF combina o resumo mensal do Finance Service com o contexto analítico calculado pelo Debt Service. Antes de chamar o provedor, remove identificadores, nomes, e-mails e descrições; grupos são enviados apenas como `Grupo 1`, `Grupo 2` ou `Sem grupo`.
+`POST /api/v1/ai/ask` accepts a question of 3 to 500 characters about income, expenses and debts. Chat is not persisted and each question is answered independently using the current service state. The route allows 15 questions per user every five minutes outside tests.
 
-A interface `IAiAnalysisProvider` possui duas implementações:
+The BFF combines Finance Service's monthly summary with the analytical context calculated by Debt Service. Before calling the provider, it removes identifiers, names, emails and descriptions; groups are sent only as `Grupo 1`, `Grupo 2` or `Sem grupo`.
 
-- `Mock`: padrão local, determinístico e sem chave;
-- `OpenAiCompatible`: usa `POST /chat/completions` e funciona com Groq, OpenRouter e outros provedores compatíveis.
+`IAiAnalysisProvider` has two implementations:
 
-Nenhum SDK de fornecedor é necessário. Para usar o free tier do Groq:
+- `Mock`: local default, deterministic and requires no key;
+- `OpenAiCompatible`: uses `POST /chat/completions` and works with Groq, OpenRouter and other compatible providers.
+
+No vendor SDK is needed. Example configuration for Groq's free tier:
 
 ```text
 Ai__Provider=OpenAiCompatible
@@ -141,7 +167,7 @@ Ai__MaxOutputTokens=800
 Ai__UseJsonResponseFormat=false
 ```
 
-Para experimentar o roteador gratuito do OpenRouter, altere somente:
+To try OpenRouter's free router, change only:
 
 ```text
 Ai__BaseUrl=https://openrouter.ai/api/v1/
@@ -150,55 +176,71 @@ Ai__ApplicationUrl=http://localhost:4200
 Ai__ApplicationName=Finance Control
 ```
 
-O provedor externo recebe apenas agregados sanitizados. Nas perguntas detalhadas, pessoas, grupos, dívidas e descrições de lançamentos são convertidos em aliases estáveis para aquela requisição. O BFF restaura os nomes somente depois de receber a resposta, sem expor o mapa de aliases ao Groq. As métricas mostradas no resultado continuam vindo dos cálculos determinísticos dos serviços, nunca do texto gerado pelo modelo. Respostas inválidas retornam ProblemDetails `502`, indisponibilidade ou limite externo retornam `503`, e timeout retorna `504`.
+The external provider receives sanitized aggregates. For detailed questions, people, groups, debts and transaction descriptions become stable aliases for that request. The BFF restores names only after receiving the response, without exposing the alias map to Groq. Displayed metrics still come from deterministic domain calculations, never model-generated text. Invalid responses return ProblemDetails `502`, external unavailability or rate limits return `503`, and timeouts return `504`.
 
-Perguntas factuais sobre quem deve, origem dos valores a pagar, totais de despesas, uso do orçamento e viabilidade das metas são respondidas deterministicamente pelo BFF. O contexto sanitizado da IA inclui limites por categoria, tendência, metas com aliases e projeção dos próximos seis meses. O modelo é usado somente nas perguntas abertas e explicações, evitando inversões entre credor e devedor, tratar projeções como garantias ou inventar valores.
+Factual questions about who owes money, the source of payables, expense totals, budget usage and goal feasibility are answered deterministically by the BFF. Sanitized AI context includes category limits, trends, aliased goals and projections for the next six months. The model is used for open questions and explanations, avoiding creditor/debtor reversals, treating projections as guarantees or inventing amounts.
 
-O BFF é a única API consumida pelo frontend. Internamente, ele chama:
+The BFF is the only API consumed by the frontend. Internally, it calls:
 
-- Finance Service em `/api/v1/finance/*`;
-- Debt Service em `/api/v1/people/*` e `/api/v1/debts/*`.
+- Finance Service under `/api/v1/finance/*`;
+- Debt Service under `/api/v1/people/*` and `/api/v1/debts/*`.
 
-O dashboard consulta em paralelo resumo, tendência, orçamento, metas e projeção do Finance Service e o resumo do Debt Service. As demais rotas funcionam como fachadas tipadas e devolvem contratos próprios do BFF.
+The dashboard queries Finance summary, trends, budgets, goals and projections, plus the Debt summary, in parallel. Other routes act as typed facades returning BFF-owned contracts.
 
-Em desenvolvimento, o BFF espera o Finance Service em `http://localhost:8081` e o Debt Service em `http://localhost:8082`.
+In development, the BFF expects Finance Service at `http://localhost:8081` and Debt Service at `http://localhost:8082`.
 
-| Variável | Obrigatória | Padrão em Development |
+| Variable | Required | Development default |
 |---|---|---|
-| `FinanceService__BaseUrl` | Sim | `http://localhost:8081` |
-| `FinanceService__TimeoutSeconds` | Não | `5` |
-| `DebtService__BaseUrl` | Sim | `http://localhost:8082` |
-| `DebtService__TimeoutSeconds` | Não | `5` |
+| `FinanceService__BaseUrl` | Yes | `http://localhost:8081` |
+| `FinanceService__TimeoutSeconds` | No | `5` |
+| `DebtService__BaseUrl` | Yes | `http://localhost:8082` |
+| `DebtService__TimeoutSeconds` | No | `5` |
 
-Falhas de integração são devolvidas pelo BFF como ProblemDetails:
+The BFF returns integration failures as ProblemDetails:
 
-- `400`, `404`, `409` ou `422`: rejeição de negócio preservada do serviço;
-- `502`: resposta inválida de um serviço;
-- `503`: serviço indisponível;
-- `504`: timeout na chamada de um serviço.
+- `400`, `404`, `409` or `422`: business rejection preserved from the service;
+- `502`: invalid service response;
+- `503`: unavailable service;
+- `504`: service call timeout.
 
-## Execução local
+## Local execution
 
-Requer o SDK fixado em `10.0.301` pelo `global.json`, o Finance Service na porta `8081` e o Debt Service na porta `8082`.
+Run PowerShell commands from this repository's root. Requires SDK `10.0.301`
+specified in [global.json](global.json) (`latestPatch`), an existing accessible
+PostgreSQL database dedicated to the BFF and, for integrated operations, Finance
+on port `8081` and Debt on port `8082`. Local email flows expect SMTP at
+`localhost:1025`, for example Mailpit.
 
 ```powershell
 dotnet restore FinanceControl.Bff.sln --locked-mode
-dotnet run --project src/FinanceControl.Bff/FinanceControl.Bff.csproj
+dotnet run --project src/FinanceControl.Bff/FinanceControl.Bff.csproj --launch-profile http
 ```
 
-Credenciais mock de desenvolvimento:
+The `http` profile selects Development and listens at `http://localhost:5111`.
+[appsettings.Development.json](src/FinanceControl.Bff/appsettings.Development.json)
+targets `finance_control_bff` at `localhost:5432`, with local username/password
+`finance_control`. For another database, set `ConnectionStrings__BffDatabase`.
+The [initializer](src/FinanceControl.Bff/Persistence/BffDatabaseInitializer.cs)
+applies EF Core migrations at startup and creates persisted demo accounts if absent.
+Use only a disposable local database for development.
+
+Development demo account credentials:
 
 ```text
 email: demo@financecontrol.local
 password: ChangeMe123!
 ```
 
-Para ambientes diferentes de Development, informe `Jwt__Key`, `DemoUser__Email`, `DemoUser__Password`, `FinanceService__BaseUrl` e `DebtService__BaseUrl` por variáveis de ambiente.
+Outside Development, configure `ConnectionStrings__BffDatabase`, `Jwt__Key`
+(at least 32 bytes), `DemoUser__Email`, `DemoUser__Password`,
+`FinanceService__BaseUrl`, `DebtService__BaseUrl` and `Cors__AllowedOrigin` for
+the environment. See all defaults in [appsettings.json](src/FinanceControl.Bff/appsettings.json).
+Keep credentials in environment variables or secret storage.
 
-### E-mail no staging
+### Staging email
 
-O desenvolvimento continua usando SMTP e Mailpit. O staging seleciona Brevo
-sem trocar a interface utilizada pelos endpoints:
+Development uses SMTP and Mailpit. Staging can select Brevo without changing the
+interface used by endpoints:
 
 ```text
 Email__Provider=Brevo
@@ -209,63 +251,73 @@ Email__FromName=Finance Control
 Email__FrontendBaseUrl=https://finance-control.pages.dev
 ```
 
-A chave é enviada somente no header `api-key` da requisição server-to-server.
-Ela nunca é devolvida ao frontend ou registrada em logs.
+The key is sent only in the `api-key` header of the server-to-server request.
+It is never returned to the frontend or logged.
 
-As chaves ASP.NET Core Data Protection são persistidas no mesmo PostgreSQL
-exclusivo do BFF. Reiniciar ou recriar o container não invalida links de
-confirmação, recuperação ou troca de e-mail ainda dentro do prazo.
+ASP.NET Core Data Protection keys are persisted in the BFF's dedicated PostgreSQL
+database. Restarting or recreating a container does not invalidate confirmation,
+recovery or email change links that are still within their lifetime.
 
-## Testes
+## Tests
+
+The [test factory](tests/FinanceControl.Bff.Tests/BffApplicationFactory.cs)
+replaces PostgreSQL with EF InMemory, skips relational initialization and uses
+fake domain clients and email sender. The suite checks HTTP behavior and rules
+under those conditions; it does not validate PostgreSQL migrations, relational
+constraints, real services or external delivery. `/health` has no database or
+dependency checks registered in `Program.cs`.
 
 ```powershell
 dotnet restore FinanceControl.Bff.sln --locked-mode
 dotnet test FinanceControl.Bff.sln --configuration Release --no-restore
 ```
 
-## Integração contínua
+## Continuous integration
 
-O workflow `.github/workflows/ci.yml` é executado em pushes e pull requests para
-`main` e `develop`, além de permitir execução manual. A pipeline restaura as
-dependências pelo lock file, executa os testes em `Release` e valida a imagem
-Docker do BFF.
+The [ci.yml](.github/workflows/ci.yml) workflow runs on pushes and pull requests
+to `main` and `develop`, and manually. It restores locked dependencies, runs
+Release tests and validates the BFF Docker image. It also validates the OpenAPI
+snapshot with oasdiff and, for PRs whose base has a contract, blocks breaking
+changes classified as errors.
 
-O workflow `.github/workflows/publish-image.yml` é executado por tags `v*` ou
-manualmente e publica no GHCR uma imagem única compatível com `linux/amd64` e
-`linux/arm64`.
+The [publish-image.yml](.github/workflows/publish-image.yml) workflow publishes
+`ghcr.io/matheus22003/finance-control-bff` for `linux/amd64` and `linux/arm64`,
+with SBOM and provenance, on pushes to `main`/`develop`, `v*` tags or manual runs.
+`main` and `develop` receive the branch tag and `sha-<first 12 characters>`;
+`v*` tags lose the `v` prefix; manual runs on another branch use `manual-<12 characters>`.
+CI and publication are separate workflows; publication does not wait for the CI
+workflow result. There is no path filter: merging only README changes into `main`
+can also publish an image. A consumer with automatic updates may deploy it;
+publication, deployment and database migration are distinct operations.
 
 ## Docker
 
-Quando o Finance Service e o Debt Service estiverem publicados no host nas portas `8081` e `8082`:
+With PostgreSQL, Finance and Debt accessible from the container, the example below
+uses Docker Desktop and local ports `5432`, `8081` and `8082`. Prepare the database
+and replace placeholders before running:
 
 ```powershell
 docker build --tag finance-control-bff:local .
 docker run --rm --publish 8080:8080 `
+  --env ConnectionStrings__BffDatabase="Host=host.docker.internal;Port=5432;Database=finance_control_bff;Username=finance_control;Password=replace-this-password" `
   --env Jwt__Key="replace-with-a-secret-key-containing-at-least-32-bytes" `
   --env DemoUser__Email="demo@example.com" `
   --env DemoUser__Password="replace-this-password" `
   --env FinanceService__BaseUrl="http://host.docker.internal:8081" `
   --env DebtService__BaseUrl="http://host.docker.internal:8082" `
+  --env Email__Host="host.docker.internal" `
   finance-control-bff:local
 ```
 
-O container escuta em `http://localhost:8080`. A terminação TLS deve ser feita pelo proxy de entrada, que encaminha `X-Forwarded-Proto`.
+The container listens at `http://localhost:8080`. TLS should terminate at the
+ingress proxy, which forwards `X-Forwarded-Proto`.
 
-## Pacotes com versão direta
+## Version sources and contributing
 
-Aplicação:
-
-- `Microsoft.AspNetCore.Authentication.JwtBearer` `10.0.10`
-- `Microsoft.AspNetCore.DataProtection.EntityFrameworkCore` `10.0.10`
-- `MailKit` `4.17.0`
-- `Microsoft.AspNetCore.OpenApi` `10.0.10`
-- `Microsoft.OpenApi` `2.11.0`
-- `Scalar.AspNetCore` `2.16.17`
-- `Swashbuckle.AspNetCore.SwaggerUI` `10.2.3`
-
-Testes:
-
-- `Microsoft.AspNetCore.Mvc.Testing` `10.0.10`
-- `Microsoft.NET.Test.Sdk` `18.8.1`
-- `xunit` `2.9.3`
-- `xunit.runner.visualstudio` `3.1.5`
+Exact versions are in the [application project](src/FinanceControl.Bff/FinanceControl.Bff.csproj),
+[test project](tests/FinanceControl.Bff.Tests/FinanceControl.Bff.Tests.csproj),
+their `packages.lock.json` files and the [Dockerfile](Dockerfile).
+Use PRs for changes and run the checks above. Public changes must keep the
+OpenAPI snapshot and clients compatible. Keep `README.md` (English) and
+`README.pt-BR.md` synchronized, including commands, links and diagrams; both
+languages should be reviewed before merging.
