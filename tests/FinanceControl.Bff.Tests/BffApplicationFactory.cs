@@ -21,6 +21,17 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
     public const string DemoPassword = "TestPassword123!";
     private readonly string _environment;
     private readonly bool _enableTestClientIpHeader;
+    public string DispatchDirectory { get; } = Path.Combine(Path.GetTempPath(), "bff-dispatch-tests-" + Guid.NewGuid().ToString("N"));
+
+    public string SetDispatchSignal(string state)
+    {
+        var generation = Guid.NewGuid().ToString("D");
+        var path = Path.Combine(DispatchDirectory, "control.json");
+        var temporary = path + ".new";
+        File.WriteAllText(temporary, System.Text.Json.JsonSerializer.Serialize(new { state, generation }));
+        File.Move(temporary, path, overwrite: true);
+        return generation;
+    }
 
     public BffApplicationFactory()
         : this("Testing")
@@ -33,6 +44,8 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
     {
         _environment = environment;
         _enableTestClientIpHeader = enableTestClientIpHeader;
+        Directory.CreateDirectory(DispatchDirectory);
+        SetDispatchSignal("Running");
     }
 
     protected override IHost CreateHost(IHostBuilder builder)
@@ -86,7 +99,10 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
                 ["Email:FromAddress"] = "no-reply@test.local",
                 ["Email:FromName"] = "Finance Control Tests",
                 ["Email:Security"] = "None",
-                ["Email:FrontendBaseUrl"] = "http://frontend.test"
+                ["Email:FrontendBaseUrl"] = "http://frontend.test",
+                ["EmailDispatch:ControlPath"] = Path.Combine(DispatchDirectory, "control.json"),
+                ["EmailDispatch:JournalPath"] = DispatchDirectory,
+                ["EmailOutboxWorker:Enabled"] = "false"
             });
         });
         builder.ConfigureServices(services =>
@@ -109,7 +125,8 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
             services.RemoveAll<IApplicationEmailSender>();
             services.AddSingleton<TestEmailSender>();
             services.AddSingleton<IApplicationEmailSender>(provider =>
-                provider.GetRequiredService<TestEmailSender>());
+                new ControlledEmailSender(provider.GetRequiredService<TestEmailSender>(),
+                    provider.GetRequiredService<EmailDispatchController>()));
         });
     }
 

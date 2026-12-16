@@ -10,6 +10,7 @@ public sealed class ConfirmationEmailOutboxProcessor(
     BffDbContext dbContext,
     UserManager<ApplicationUser> userManager,
     IApplicationEmailSender emailSender,
+    EmailDispatchController dispatchController,
     EmailLinkFactory linkFactory,
     TimeProvider timeProvider,
     ILogger<ConfirmationEmailOutboxProcessor> logger)
@@ -21,10 +22,19 @@ public sealed class ConfirmationEmailOutboxProcessor(
         CancellationToken cancellationToken,
         Guid? onlyUserId = null)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var operation = dispatchController.TryBegin("outbox");
+        if (operation is null) return false;
         var now = timeProvider.GetUtcNow();
         var message = await TryClaimNextAsync(now, cancellationToken, onlyUserId);
-        if (message is null) return false;
+        if (message is null)
+        {
+            operation.Complete();
+            return false;
+        }
+        operation.SetOutboxReference(message.Id);
         var processingStartedAt = timeProvider.GetTimestamp();
+        var accepted = false;
 
         try
         {
@@ -35,6 +45,7 @@ public sealed class ConfirmationEmailOutboxProcessor(
                 message.IsActive = false;
                 message.LeaseExpiresAt = null;
                 await dbContext.SaveChangesAsync(cancellationToken);
+                operation.Complete();
                 return true;
             }
 
@@ -47,6 +58,7 @@ public sealed class ConfirmationEmailOutboxProcessor(
                 "Confirme seu e-mail | Finance Control",
                 AuthEmailTemplates.Confirmation(user.DisplayName, link),
                 cancellationToken);
+            accepted = true;
 
             message.Status = ConfirmationEmailOutboxStatus.Delivered;
             message.IsActive = false;
@@ -65,11 +77,24 @@ public sealed class ConfirmationEmailOutboxProcessor(
         {
             throw;
         }
+        catch (EmailDeliveryUncertainException)
+        {
+            // Keep Processing + the durable journal. Lease expiry does not
+            // authorize another claim while this uncertainty is unresolved.
+            throw;
+        }
+        catch (Exception exception) when (accepted)
+        {
+            // Provider accepted, but the database may not have recorded it.
+            // Never turn that into an automatic delivery retry.
+            throw new EmailDeliveryUncertainException(exception);
+        }
         catch (DbUpdateConcurrencyException)
         {
             logger.LogWarning(
                 "Account confirmation email message {OutboxMessageId} lost its lease before completion.",
                 message.Id);
+            throw;
         }
         catch (Exception exception)
         {
@@ -80,6 +105,7 @@ public sealed class ConfirmationEmailOutboxProcessor(
                 timeProvider.GetElapsedTime(processingStartedAt));
         }
 
+        operation.Complete();
         return true;
     }
 

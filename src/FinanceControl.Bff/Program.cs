@@ -44,6 +44,7 @@ builder.Services.AddProblemDetails(options =>
 builder.Services.AddExceptionHandler<FinanceServiceExceptionHandler>();
 builder.Services.AddExceptionHandler<DebtServiceExceptionHandler>();
 builder.Services.AddExceptionHandler<AiProviderExceptionHandler>();
+builder.Services.AddExceptionHandler<EmailDispatchExceptionHandler>();
 
 var bffDatabaseConnection = builder.Configuration.GetConnectionString("BffDatabase")
     ?? throw new InvalidOperationException("ConnectionStrings:BffDatabase must be configured.");
@@ -93,6 +94,8 @@ builder.Services
         "Brevo requires Email:ApiKey.")
     .ValidateOnStart();
 builder.Services.AddSingleton<EmailLinkFactory>();
+builder.Services.Configure<EmailDispatchOptions>(builder.Configuration.GetSection("EmailDispatch"));
+builder.Services.AddSingleton<EmailDispatchController>();
 builder.Services.AddTransient<SmtpEmailSender>();
 builder.Services.AddHttpClient<BrevoEmailSender>((serviceProvider, client) =>
 {
@@ -110,9 +113,10 @@ builder.Services.AddTransient<IApplicationEmailSender>(serviceProvider =>
     var options = serviceProvider
         .GetRequiredService<Microsoft.Extensions.Options.IOptions<EmailOptions>>()
         .Value;
-    return options.UsesBrevo
+    IApplicationEmailSender provider = options.UsesBrevo
         ? serviceProvider.GetRequiredService<BrevoEmailSender>()
         : serviceProvider.GetRequiredService<SmtpEmailSender>();
+    return new ControlledEmailSender(provider, serviceProvider.GetRequiredService<EmailDispatchController>());
 });
 
 builder.Services
@@ -279,7 +283,7 @@ builder.Services.AddSingleton<IUserIdProvider, NotificationUserIdProvider>();
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddScoped<ConfirmationEmailOutboxQueue>();
 builder.Services.AddScoped<ConfirmationEmailOutboxProcessor>();
-if (!builder.Environment.IsEnvironment("Testing"))
+if (ConfirmationEmailOutboxWorkerRegistration.IsEnabled(builder.Environment, builder.Configuration))
 {
     builder.Services.AddHostedService<ConfirmationEmailOutboxWorker>();
 }
@@ -452,6 +456,7 @@ if (!builder.Configuration.GetValue<bool>("Testing:SkipDatabaseInitialization"))
     await scope.ServiceProvider.GetRequiredService<BffDatabaseInitializer>().InitializeAsync();
 }
 
+app.Use(EmailDispatchEndpoints.HandleStatusAsync);
 app.UseForwardedHeaders();
 app.UseMiddleware<CorrelationIdMiddleware>();
 app.UseExceptionHandler();
@@ -467,6 +472,19 @@ app.UseCors("notification-hub");
 app.UseAuthentication();
 app.UseRateLimiter();
 app.UseAuthorization();
+
+// Uniform maintenance response before account lookup avoids turning the paused
+// password-reset path into an account-existence oracle. The sender rechecks at
+// the actual delivery admission, closing the race after this early check.
+app.Use(async (context, next) =>
+{
+    if (HttpMethods.IsPost(context.Request.Method) &&
+        (context.Request.Path == "/api/v1/auth/forgot-password" ||
+         context.Request.Path == "/api/v1/users/me/email-change") &&
+        context.RequestServices.GetRequiredService<EmailDispatchController>().GetStatus().State != "Running")
+        throw new EmailDispatchPausedException();
+    await next(context);
+});
 
 if (app.Environment.IsDevelopment() || app.Environment.IsEnvironment("Testing"))
 {
