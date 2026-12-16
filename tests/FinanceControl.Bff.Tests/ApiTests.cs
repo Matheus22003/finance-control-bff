@@ -843,7 +843,7 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
             var failedMessage = await GetConfirmationOutboxMessageAsync(email);
             Assert.Equal(ConfirmationEmailOutboxStatus.Pending, failedMessage.Status);
             Assert.Equal(1, failedMessage.AttemptCount);
-            Assert.Equal(nameof(InvalidOperationException), failedMessage.LastErrorType);
+            Assert.Equal("email_provider_http_429", failedMessage.LastErrorType);
             Assert.True(failedMessage.NextAttemptAt > DateTimeOffset.UtcNow);
             Assert.DoesNotContain(emailSender.Messages, message => message.RecipientAddress == email);
 

@@ -70,7 +70,7 @@ public static class AuthEndpoints
             .Produces(202).ProducesValidationProblem();
         group.MapPost("/auth/forgot-password", ForgotPassword).AllowAnonymous()
             .RequireRateLimiting("auth-sensitive").WithTags("Auth")
-            .Produces(202).ProducesValidationProblem();
+            .Produces(202).ProducesValidationProblem().ProducesProblem(503);
         group.MapPost("/auth/reset-password", ResetPassword).AllowAnonymous()
             .RequireRateLimiting("auth-sensitive").WithTags("Auth")
             .Produces(204).ProducesValidationProblem().ProducesProblem(400);

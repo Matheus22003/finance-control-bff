@@ -13,21 +13,24 @@ public sealed class TestEmailSender : IApplicationEmailSender
 
     public Exception? FailureException { get; set; }
 
-    public Task SendAsync(
+    public Func<CancellationToken, Task>? BeforeSendAsync { get; set; }
+
+    public async Task SendAsync(
         string recipientAddress,
         string recipientName,
         string subject,
         string htmlBody,
         CancellationToken cancellationToken)
     {
+        if (BeforeSendAsync is { } beforeSend) await beforeSend(cancellationToken);
         if (string.Equals(FailingRecipient, recipientAddress, StringComparison.OrdinalIgnoreCase))
         {
-            throw FailureException ?? new InvalidOperationException(
-                "The test email sender is configured to fail for this recipient.");
+            // The fake explicitly rejects without accepting. Unknown transport
+            // exceptions are tested separately and must NOT schedule a retry.
+            throw FailureException ?? new EmailDeliveryException("email_provider_http_429", isTransient: true);
         }
 
         _messages.Enqueue(new SentEmail(recipientAddress, recipientName, subject, htmlBody));
-        return Task.CompletedTask;
     }
 }
 
