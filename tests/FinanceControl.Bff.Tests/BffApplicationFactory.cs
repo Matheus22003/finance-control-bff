@@ -21,6 +21,7 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
     public const string DemoPassword = "TestPassword123!";
     private readonly string _environment;
     private readonly bool _enableTestClientIpHeader;
+    private readonly bool _omitQaProvisioningValues;
     public string DispatchDirectory { get; } = Path.Combine(Path.GetTempPath(), "bff-dispatch-tests-" + Guid.NewGuid().ToString("N"));
 
     public string SetDispatchSignal(string state)
@@ -40,10 +41,12 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
 
     internal BffApplicationFactory(
         string environment,
-        bool enableTestClientIpHeader = false)
+        bool enableTestClientIpHeader = false,
+        bool omitQaProvisioningValues = false)
     {
         _environment = environment;
         _enableTestClientIpHeader = enableTestClientIpHeader;
+        _omitQaProvisioningValues = omitQaProvisioningValues;
         Directory.CreateDirectory(DispatchDirectory);
         SetDispatchSignal("Running");
     }
@@ -78,7 +81,7 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
         builder.UseEnvironment(_environment);
         builder.ConfigureAppConfiguration((_, configuration) =>
         {
-            configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            var settings = new Dictionary<string, string?>
             {
                 ["Jwt:Issuer"] = "finance-control-bff-tests",
                 ["Jwt:Audience"] = "finance-control-bff-tests",
@@ -88,6 +91,7 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
                 ["DemoUser:Password"] = DemoPassword,
                 ["DemoUser:FriendEmail"] = "friend@test.local",
                 ["DemoUser:FriendPassword"] = DemoPassword,
+                ["QaProvisioning:Enabled"] = _environment == "QA" ? "true" : "false",
                 ["Testing:SkipDatabaseInitialization"] = "true",
                 ["ConnectionStrings:BffDatabase"] = "Host=localhost;Database=bff_tests;Username=test;Password=test",
                 ["FinanceService:BaseUrl"] = "http://finance-service.test",
@@ -99,11 +103,18 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
                 ["Email:FromAddress"] = "no-reply@test.local",
                 ["Email:FromName"] = "Finance Control Tests",
                 ["Email:Security"] = "None",
-                ["Email:FrontendBaseUrl"] = "http://frontend.test",
+                ["Email:FrontendBaseUrl"] = _environment == "QA" ? "https://localhost" : "http://frontend.test",
                 ["EmailDispatch:ControlPath"] = Path.Combine(DispatchDirectory, "control.json"),
                 ["EmailDispatch:JournalPath"] = DispatchDirectory,
                 ["EmailOutboxWorker:Enabled"] = "false"
-            });
+            };
+            if (!_omitQaProvisioningValues)
+            {
+                settings["QaProvisioning:TargetEmail"] = "qa2@test.com";
+                settings["QaProvisioning:DisplayName"] = "Conta QA2";
+                settings["QaProvisioning:PublicBaseUrl"] = "https://localhost";
+            }
+            configuration.AddInMemoryCollection(settings);
         });
         builder.ConfigureServices(services =>
         {
