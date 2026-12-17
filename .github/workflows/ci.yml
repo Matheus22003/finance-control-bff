@@ -72,3 +72,41 @@ jobs:
 
       - name: Compilar imagem Docker
         run: docker build --tag finance-control-bff:ci .
+
+  qa-provisioning-postgres:
+    name: Provisionador QA em PostgreSQL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17.10-alpine
+        env:
+          POSTGRES_USER: qa_gate
+          POSTGRES_PASSWORD: synthetic-fixture-not-a-secret
+          POSTGRES_DB: postgres
+        ports:
+          - 55491:5432
+        options: >-
+          --health-cmd "pg_isready -U qa_gate -d postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configurar .NET
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - name: Restaurar dependências bloqueadas
+        run: dotnet restore FinanceControl.Bff.sln --locked-mode
+      - name: Provar concorrência e rollback
+        env:
+          BFF_RUN_QA_POSTGRES_TESTS: '1'
+        run: >-
+          dotnet test tests/FinanceControl.Bff.Tests/FinanceControl.Bff.Tests.csproj
+          --configuration Release --no-restore
+          --filter FullyQualifiedName~QaProvisioningPostgresTests
+          --logger "console;verbosity=normal"

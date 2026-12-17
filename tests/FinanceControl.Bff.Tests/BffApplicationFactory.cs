@@ -8,10 +8,12 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Hosting;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using System.Net;
+using Npgsql;
 
 namespace FinanceControl.Bff.Tests;
 
@@ -22,6 +24,7 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
     private readonly string _environment;
     private readonly bool _enableTestClientIpHeader;
     private readonly bool _omitQaProvisioningValues;
+    private readonly IInterceptor? _qaPostgresInterceptor;
     public string DispatchDirectory { get; } = Path.Combine(Path.GetTempPath(), "bff-dispatch-tests-" + Guid.NewGuid().ToString("N"));
 
     public string SetDispatchSignal(string state)
@@ -42,11 +45,13 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
     internal BffApplicationFactory(
         string environment,
         bool enableTestClientIpHeader = false,
-        bool omitQaProvisioningValues = false)
+        bool omitQaProvisioningValues = false,
+        IInterceptor? qaPostgresInterceptor = null)
     {
         _environment = environment;
         _enableTestClientIpHeader = enableTestClientIpHeader;
         _omitQaProvisioningValues = omitQaProvisioningValues;
+        _qaPostgresInterceptor = qaPostgresInterceptor;
         Directory.CreateDirectory(DispatchDirectory);
         SetDispatchSignal("Running");
     }
@@ -124,11 +129,37 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
             }
 
             var databaseName = $"bff-tests-{Guid.NewGuid()}";
+            var postgresDatabaseName = $"qa_gate_{Guid.NewGuid():N}";
             services.RemoveAll<DbContextOptions<BffDbContext>>();
             services.RemoveAll<Microsoft.EntityFrameworkCore.Infrastructure.IDbContextOptionsConfiguration<BffDbContext>>();
             services.RemoveAll<BffDbContext>();
             services.AddDbContext<BffDbContext>(options =>
-                options.UseInMemoryDatabase(databaseName));
+            {
+                if (_qaPostgresInterceptor is null)
+                {
+                    options.UseInMemoryDatabase(databaseName);
+                    return;
+                }
+
+                if (_environment != "QA" || Environment.GetEnvironmentVariable("BFF_RUN_QA_POSTGRES_TESTS") != "1")
+                    throw new InvalidOperationException("PostgreSQL QA tests require an explicit disposable-server opt-in.");
+
+                // No environment-supplied connection string or existing database is accepted.
+                // CI owns this synthetic credential and the dedicated loopback service port.
+                var connection = new NpgsqlConnectionStringBuilder
+                {
+                    Host = "127.0.0.1",
+                    Port = 55491,
+                    Database = postgresDatabaseName,
+                    Username = "qa_gate",
+                    Password = "synthetic-fixture-not-a-secret",
+                    SslMode = SslMode.Disable,
+                    Pooling = false,
+                    Timeout = 5,
+                    CommandTimeout = 20
+                };
+                options.UseNpgsql(connection.ConnectionString).AddInterceptors(_qaPostgresInterceptor);
+            });
             services.RemoveAll<IFinanceServiceClient>();
             services.AddSingleton<IFinanceServiceClient, FakeFinanceServiceClient>();
             services.RemoveAll<IDebtServiceClient>();
@@ -136,8 +167,12 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
             services.RemoveAll<IApplicationEmailSender>();
             services.AddSingleton<TestEmailSender>();
             services.AddSingleton<IApplicationEmailSender>(provider =>
-                new ControlledEmailSender(provider.GetRequiredService<TestEmailSender>(),
-                    provider.GetRequiredService<EmailDispatchController>()));
+            {
+                var sender = provider.GetRequiredService<TestEmailSender>();
+                return _qaPostgresInterceptor is not null
+                    ? sender
+                    : new ControlledEmailSender(sender, provider.GetRequiredService<EmailDispatchController>());
+            });
         });
     }
 
