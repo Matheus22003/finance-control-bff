@@ -465,18 +465,12 @@ var app = builder.Build();
 
 if (runQaProvisioning)
 {
-    if (!builder.Environment.IsEnvironment("QA"))
-    {
-        throw new InvalidOperationException(
-            "--provision-qa2 is only available when ASPNETCORE_ENVIRONMENT is QA.");
-    }
-
     await using var provisioningScope = app.Services.CreateAsyncScope();
     var receipt = await provisioningScope.ServiceProvider
         .GetRequiredService<QaProvisioner>()
         .ProvisionAsync();
     Console.WriteLine(
-        $"QA provisioning succeeded. Operation {receipt.OperationId}; target {receipt.TargetEmail}; " +
+        $"QA provisioning succeeded. Operation {receipt.OperationId}; " +
         $"created at {receipt.CreatedAt:O}. Invitation submitted; mailbox receipt remains unverified.");
     return;
 }
@@ -554,7 +548,7 @@ app.MapHealthChecks("/health", new HealthCheckOptions
 
 var apiV1 = app.MapGroup("/api/v1");
 apiV1.MapAuthEndpoints();
-if (app.Environment.IsEnvironment("QA") &&
+if ((app.Environment.IsEnvironment("QA") || app.Environment.IsProduction()) &&
     app.Configuration.GetValue<bool>("QaProvisioning:Enabled"))
 {
     apiV1.MapQaAccessEndpoints();

@@ -76,7 +76,8 @@ public sealed class QaProvisioningTests
     {
         using var factory = new BffApplicationFactory("QA");
         var invitation = await ProvisionAsync(factory);
-        using var client = factory.CreateClient();
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+            { BaseAddress = new Uri("https://localhost") });
 
         using var response = await client.GetAsync("/api/v1/auth/qa-access");
         var html = await response.Content.ReadAsStringAsync();

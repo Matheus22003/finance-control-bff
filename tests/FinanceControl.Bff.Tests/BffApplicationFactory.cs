@@ -25,6 +25,8 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
     private readonly bool _enableTestClientIpHeader;
     private readonly bool _omitQaProvisioningValues;
     private readonly IInterceptor? _qaPostgresInterceptor;
+    private readonly string? _qaAuthorizationDirectory;
+    private readonly Guid _qaDatabaseId;
     public string DispatchDirectory { get; } = Path.Combine(Path.GetTempPath(), "bff-dispatch-tests-" + Guid.NewGuid().ToString("N"));
 
     public string SetDispatchSignal(string state)
@@ -46,12 +48,15 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
         string environment,
         bool enableTestClientIpHeader = false,
         bool omitQaProvisioningValues = false,
-        IInterceptor? qaPostgresInterceptor = null)
+        IInterceptor? qaPostgresInterceptor = null,
+        string? qaAuthorizationDirectory = null, Guid? qaDatabaseId = null)
     {
         _environment = environment;
         _enableTestClientIpHeader = enableTestClientIpHeader;
         _omitQaProvisioningValues = omitQaProvisioningValues;
         _qaPostgresInterceptor = qaPostgresInterceptor;
+        _qaAuthorizationDirectory = qaAuthorizationDirectory;
+        _qaDatabaseId = qaDatabaseId ?? Guid.NewGuid();
         Directory.CreateDirectory(DispatchDirectory);
         SetDispatchSignal("Running");
     }
@@ -96,7 +101,8 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
                 ["DemoUser:Password"] = DemoPassword,
                 ["DemoUser:FriendEmail"] = "friend@test.local",
                 ["DemoUser:FriendPassword"] = DemoPassword,
-                ["QaProvisioning:Enabled"] = _environment == "QA" ? "true" : "false",
+                ["QaProvisioning:Enabled"] = _environment == "QA" || _qaAuthorizationDirectory is not null ? "true" : "false",
+                ["QaProvisioning:AuthorizationDirectory"] = _qaAuthorizationDirectory,
                 ["Testing:SkipDatabaseInitialization"] = "true",
                 ["ConnectionStrings:BffDatabase"] = "Host=localhost;Database=bff_tests;Username=test;Password=test",
                 ["FinanceService:BaseUrl"] = "http://finance-service.test",
@@ -129,7 +135,7 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
             }
 
             var databaseName = $"bff-tests-{Guid.NewGuid()}";
-            var postgresDatabaseName = $"qa_gate_{Guid.NewGuid():N}";
+            var postgresDatabaseName = $"qa_gate_{_qaDatabaseId:N}";
             services.RemoveAll<DbContextOptions<BffDbContext>>();
             services.RemoveAll<Microsoft.EntityFrameworkCore.Infrastructure.IDbContextOptionsConfiguration<BffDbContext>>();
             services.RemoveAll<BffDbContext>();
@@ -141,7 +147,7 @@ public sealed class BffApplicationFactory : WebApplicationFactory<Program>
                     return;
                 }
 
-                if (_environment != "QA" || Environment.GetEnvironmentVariable("BFF_RUN_QA_POSTGRES_TESTS") != "1")
+                if (_environment is not ("QA" or "Production") || Environment.GetEnvironmentVariable("BFF_RUN_QA_POSTGRES_TESTS") != "1")
                     throw new InvalidOperationException("PostgreSQL QA tests require an explicit disposable-server opt-in.");
 
                 // No environment-supplied connection string or existing database is accepted.

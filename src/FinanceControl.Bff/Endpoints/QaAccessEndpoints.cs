@@ -20,9 +20,13 @@ public static class QaAccessEndpoints
         return group;
     }
 
-    private static IResult LandingPage(HttpContext context)
+    private static async Task<IResult> LandingPage(HttpContext context, QaProvisioner provisioner)
     {
         SetPrivateHeaders(context);
+        if (!context.Request.IsHttps || !await provisioner.CanLandAsync(context.RequestAborted))
+            return Results.NotFound();
+        if (context.Request.Query.TryGetValue("ngsw-bypass", out var bypass) && bypass.Count == 1 && bypass[0] == "true")
+            context.Response.Headers["X-QA-Worker-Bypass"] = "true";
         // HTML parsing normalizes line endings before checking the inline script's CSP hash.
         var script = ClaimScript.ReplaceLineEndings("\n");
         var scriptHash = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(script)));
@@ -42,28 +46,47 @@ public static class QaAccessEndpoints
         TimeProvider timeProvider)
     {
         SetPrivateHeaders(context);
+        if (!provisioner.CanClaim(request.UserId))
+        {
+            provisioner.Audit("unbound", "browser", "claim-refused");
+            return InvalidInvitation();
+        }
         var publicBaseUrl = new Uri(context.RequestServices
             .GetRequiredService<IOptions<QaProvisioningOptions>>().Value.PublicBaseUrl.Trim().TrimEnd('/'));
         if (!context.Request.IsHttps ||
             context.Request.Headers.Origin.ToString() != publicBaseUrl.GetLeftPart(UriPartial.Authority))
+        {
+            provisioner.Audit("unbound", "browser", "claim-refused");
             return InvalidInvitation();
+        }
 
-        await using var transaction = dbContext.Database.IsRelational()
-            ? await dbContext.Database.BeginTransactionAsync(context.RequestAborted)
-            : null;
-        var user = await provisioner.ConsumeAsync(request.UserId, request.Token);
-        if (user is null) return InvalidInvitation();
         try
         {
+            await using var transaction = dbContext.Database.IsRelational()
+                ? await dbContext.Database.BeginTransactionAsync(context.RequestAborted)
+                : null;
+            var user = await provisioner.ConsumeAsync(request.UserId, request.Token);
+            if (user is null)
+            {
+                provisioner.Audit("unbound", "browser", "claim-refused");
+                return InvalidInvitation();
+            }
             var response = await AuthEndpoints.CreateSessionResponse(context, user, dbContext,
                 tokenService, refreshTokenService, sessionOptions.Value, timeProvider.GetUtcNow());
+            if (!provisioner.CanClaim(request.UserId))
+            {
+                context.Response.Headers.Remove("Set-Cookie");
+                return InvalidInvitation();
+            }
             if (transaction is not null) await transaction.CommitAsync(context.RequestAborted);
+            provisioner.Audit(user.Id.ToString("N"), "browser", "consumed");
             return response;
         }
         catch
         {
             context.Response.Headers.Remove("Set-Cookie");
-            throw;
+            provisioner.Audit(request.UserId.ToString("N"), "browser", "claim-failed");
+            return Results.Problem(statusCode: 500, title: "QA invitation confirmation failed");
         }
     }
 

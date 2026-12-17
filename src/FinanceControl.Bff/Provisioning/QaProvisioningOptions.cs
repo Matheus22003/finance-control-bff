@@ -9,6 +9,8 @@ public sealed class QaProvisioningOptions
 
     public bool Enabled { get; init; }
 
+    public string AuthorizationDirectory { get; init; } = string.Empty;
+
     public string TargetEmail { get; init; } = string.Empty;
 
     public string DisplayName { get; init; } = "Conta QA2";

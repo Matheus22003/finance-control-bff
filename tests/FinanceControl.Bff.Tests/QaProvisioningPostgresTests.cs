@@ -1,6 +1,7 @@
 using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using FinanceControl.Bff.Endpoints;
 using FinanceControl.Bff.Persistence;
 using FinanceControl.Bff.Provisioning;
@@ -18,7 +19,13 @@ public sealed class QaProvisioningPostgresTests
     public async Task ConcurrentClaims_ConsumeExactlyOnce_AndPersistExactlyOneSession()
     {
         var barrier = new ConcurrentDeletes();
-        using var factory = new BffApplicationFactory("QA", qaPostgresInterceptor: barrier);
+        using var window = new ProductionWindow();
+        using var factory = window.CreateFactory(barrier);
+        using var preflight = CreateClient(factory);
+        using var probe = await preflight.GetAsync("/api/v1/auth/qa-access?ngsw-bypass=true");
+        Assert.Equal(HttpStatusCode.OK, probe.StatusCode);
+        Assert.Equal("true", Assert.Single(probe.Headers.GetValues("X-QA-Worker-Bypass")));
+        Assert.False(probe.Headers.Contains("Set-Cookie"));
         var invitation = await ProvisionAsync(factory);
         Assert.Equal((false, 1, 0), await ReadStateAsync(factory, invitation.UserId));
 
@@ -36,13 +43,19 @@ public sealed class QaProvisioningPostgresTests
         Assert.True(Assert.Single(responses, r => r.StatusCode == HttpStatusCode.OK).Headers.Contains("Set-Cookie"));
         Assert.False(Assert.Single(responses, r => r.StatusCode == HttpStatusCode.BadRequest).Headers.Contains("Set-Cookie"));
         Assert.Equal((true, 0, 1), await ReadStateAsync(factory, invitation.UserId));
+        using var restarted = window.CreateFactory(barrier);
+        using var afterRestart = CreateClient(restarted);
+        using var closed = await afterRestart.GetAsync("/api/v1/auth/qa-access");
+        Assert.Equal(HttpStatusCode.NotFound, closed.StatusCode);
+        await AssertIssuanceRefusedAsync(restarted);
     }
 
     [PostgresFact]
     public async Task FailureBeforeCommit_RestoresInvitation_AndLeavesNoConfirmationOrSession()
     {
         var fault = new FailBeforeCommit();
-        using var factory = new BffApplicationFactory("QA", qaPostgresInterceptor: fault);
+        using var window = new ProductionWindow();
+        using var factory = window.CreateFactory(fault);
         var invitation = await ProvisionAsync(factory);
         Assert.Equal((false, 1, 0), await ReadStateAsync(factory, invitation.UserId));
         using var client = CreateClient(factory);
@@ -57,6 +70,105 @@ public sealed class QaProvisioningPostgresTests
         using var retry = await ClaimAsync(client, invitation);
         Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
         Assert.Equal((true, 0, 1), await ReadStateAsync(factory, invitation.UserId));
+    }
+
+    [PostgresFact]
+    public async Task FlagWithoutApproval_DoesNotOpenLandingOrIssue()
+    {
+        using var window = new ProductionWindow(approve: false);
+        using var factory = window.CreateFactory(new FailBeforeCommit());
+        using var client = CreateClient(factory);
+        using var landing = await client.GetAsync("/api/v1/auth/qa-access");
+        Assert.Equal(HttpStatusCode.NotFound, landing.StatusCode);
+        await AssertIssuanceRefusedAsync(factory);
+    }
+
+    [PostgresFact]
+    public async Task UncertainSubmission_IsSpentAndClosedAfterRestart()
+    {
+        using var window = new ProductionWindow();
+        using var factory = window.CreateFactory(new FailBeforeCommit());
+        factory.Services.GetRequiredService<TestEmailSender>().FailingRecipient = "qa2@test.com";
+        await AssertIssuanceRefusedAsync(factory);
+        Assert.Equal((false, 1, 0), await ReadStateAsync(factory, window.OperationId));
+        using var restarted = window.CreateFactory(new FailBeforeCommit());
+        using var client = CreateClient(restarted);
+        using var landing = await client.GetAsync("/api/v1/auth/qa-access");
+        Assert.Equal(HttpStatusCode.NotFound, landing.StatusCode);
+        await AssertIssuanceRefusedAsync(restarted);
+        Assert.Empty(restarted.Services.GetRequiredService<TestEmailSender>().Messages);
+    }
+
+    [PostgresFact]
+    public async Task ConcurrentIssuance_SpendsApprovalOnce_BeforeEmail()
+    {
+        using var window = new ProductionWindow();
+        using var factory = window.CreateFactory(new FailBeforeCommit());
+        var services = factory.Services;
+        async Task<bool> Issue()
+        {
+            await using var scope = services.CreateAsyncScope();
+            try { await scope.ServiceProvider.GetRequiredService<QaProvisioner>().ProvisionAsync(); return true; }
+            catch (InvalidOperationException e) when (e.Message.StartsWith("QA issuance refused", StringComparison.Ordinal))
+            { return false; }
+        }
+
+        var attempts = await Task.WhenAll(Task.Run(Issue), Task.Run(Issue));
+        Assert.Single(attempts, success => success);
+        Assert.Single(services.GetRequiredService<TestEmailSender>().Messages);
+        Assert.Equal((false, 1, 0), await ReadStateAsync(factory, window.OperationId));
+    }
+
+    [PostgresFact]
+    public async Task RevokedExpiredOrReplacedApproval_RejectsIssuedInvitationAfterRestart()
+    {
+        foreach (var change in new[] { "expire", "revoke", "replace" })
+        {
+            using var window = new ProductionWindow();
+            using var factory = window.CreateFactory(new FailBeforeCommit());
+            var invitation = await ProvisionAsync(factory);
+            if (change == "revoke") window.Revoke();
+            else if (change == "expire") window.Expire();
+            else window.Replace();
+            using var restarted = window.CreateFactory(new FailBeforeCommit());
+            using var client = CreateClient(restarted);
+            using var landing = await client.GetAsync("/api/v1/auth/qa-access");
+            using var result = await ClaimAsync(client, invitation);
+            Assert.Equal(HttpStatusCode.NotFound, landing.StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, result.StatusCode);
+            Assert.False(result.Headers.Contains("Set-Cookie"));
+            Assert.Equal((false, 1, 0), await ReadStateAsync(restarted, invitation.UserId));
+        }
+    }
+
+    private static async Task AssertIssuanceRefusedAsync(BffApplicationFactory factory)
+    {
+        await using var scope = factory.Services.CreateAsyncScope();
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            scope.ServiceProvider.GetRequiredService<QaProvisioner>().ProvisionAsync());
+    }
+
+    private sealed class ProductionWindow : IDisposable
+    {
+        private readonly string _directory = Path.Combine(Path.GetTempPath(), $"bff-qa-window-{Guid.NewGuid():N}");
+        private readonly Guid _databaseId = Guid.NewGuid();
+        public Guid OperationId { get; } = Guid.NewGuid();
+
+        public ProductionWindow(bool approve = true)
+        {
+            Directory.CreateDirectory(_directory);
+            if (approve) WriteApproval(DateTimeOffset.UtcNow.AddMinutes(10));
+        }
+
+        public BffApplicationFactory CreateFactory(IInterceptor interceptor) => new("Production",
+            qaPostgresInterceptor: interceptor, qaAuthorizationDirectory: _directory, qaDatabaseId: _databaseId);
+
+        public void Revoke() => File.WriteAllText(Path.Combine(_directory, $"{OperationId:N}.revoked"), "1");
+        public void Expire() => WriteApproval(DateTimeOffset.UtcNow.AddMinutes(-1));
+        public void Replace() => WriteApproval(DateTimeOffset.UtcNow.AddMinutes(11));
+        private void WriteApproval(DateTimeOffset expiry) => File.WriteAllText(Path.Combine(_directory, "approval.json"),
+            JsonSerializer.Serialize(new QaProductionGate.Approval(OperationId, expiry, "qa2@test.com", "https://localhost")));
+        public void Dispose() => Directory.Delete(_directory, recursive: true);
     }
 
     private static HttpClient CreateClient(BffApplicationFactory factory) => factory.CreateClient(

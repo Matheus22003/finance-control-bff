@@ -27,26 +27,27 @@ public sealed class QaProvisioner(
         CancellationToken cancellationToken = default)
     {
         var options = optionsAccessor.Value;
-        EnsureProvisioningIsAllowed(options);
+        var now = timeProvider.GetUtcNow();
+        var approval = hostEnvironment.IsProduction() ? QaProductionGate.Read(options, now) : null;
+        var operation = approval?.OperationId ?? Guid.NewGuid();
+        var operationId = operation.ToString("N");
+        if (hostEnvironment.IsProduction())
+        {
+            if (approval is null || !dbContext.Database.IsRelational() ||
+                !QaProductionGate.Mark(options, operation, "spent"))
+            {
+                Audit(operationId, "host-local", "issuance-refused");
+                throw new InvalidOperationException("QA issuance refused: authorization absent, closed, or spent.");
+            }
+        }
+        else EnsureProvisioningIsAllowed(options);
+        Audit(operationId, "host-local", "issuance-started");
         var publicBaseUrl = new Uri(options.PublicBaseUrl.Trim().TrimEnd('/'));
 
-        var operationId = Guid.NewGuid().ToString("N");
         var targetEmail = options.NormalizedTargetEmail;
-        if (await userManager.FindByEmailAsync(targetEmail) is not null)
-        {
-            logger.LogWarning(
-                "QA account provisioning refused because the target already exists. Actor {Actor}; operation {OperationId}; target {TargetEmail}.",
-                "host-local",
-                operationId,
-                targetEmail);
-            throw new InvalidOperationException(
-                "QA provisioning refused because the configured target account already exists.");
-        }
-
-        var now = timeProvider.GetUtcNow();
         var user = new ApplicationUser
         {
-            Id = Guid.NewGuid(),
+            Id = operation,
             UserName = targetEmail,
             Email = targetEmail,
             DisplayName = options.DisplayName.Trim(),
@@ -54,23 +55,20 @@ public sealed class QaProvisioner(
         };
         var generatedPassword = QaPasswordGenerator.Create();
         var token = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
-        var verifier = new QaInvitationVerifier(
-            operationId, HashToken(token), now.AddMinutes(QaProvisioningOptions.InvitationLifetimeMinutes));
-
-        await using var transaction = dbContext.Database.IsRelational()
-            ? await dbContext.Database.BeginTransactionAsync(cancellationToken)
-            : null;
+        var expires = approval?.ExpiresAt ?? now.AddMinutes(QaProvisioningOptions.InvitationLifetimeMinutes);
+        var verifier = new QaInvitationVerifier(operationId, HashToken(token), expires);
 
         try
         {
+            if ((approval is not null && QaProductionGate.Read(options, timeProvider.GetUtcNow()) != approval) ||
+                await userManager.FindByEmailAsync(targetEmail) is not null)
+                throw new InvalidOperationException();
+            await using var transaction = dbContext.Database.IsRelational()
+                ? await dbContext.Database.BeginTransactionAsync(cancellationToken)
+                : null;
             var createResult = await userManager.CreateAsync(user, generatedPassword);
             if (!createResult.Succeeded)
-            {
-                var errors = string.Join(
-                    "; ",
-                    createResult.Errors.Select(error => $"{error.Code}: {error.Description}"));
-                throw new InvalidOperationException($"Could not create the QA account: {errors}");
-            }
+                throw new InvalidOperationException();
 
             var stored = await userManager.SetAuthenticationTokenAsync(
                 user, InvitationProvider, InvitationName, JsonSerializer.Serialize(verifier));
@@ -78,16 +76,10 @@ public sealed class QaProvisioner(
                 throw new InvalidOperationException("Could not persist the QA invitation verifier.");
             if (transaction is not null) await transaction.CommitAsync(cancellationToken);
         }
-        catch (Exception exception)
+        catch (Exception)
         {
-            logger.LogError(
-                "QA account provisioning failed. Actor {Actor}; operation {OperationId}; target {TargetEmail}; error type {ErrorType}; failedAt {FailedAt}.",
-                "host-local",
-                operationId,
-                targetEmail,
-                exception.GetType().Name,
-                timeProvider.GetUtcNow());
-            throw new InvalidOperationException("QA provisioning failed before invitation submission; reconcile the operation before retrying.");
+            Audit(operationId, "host-local", "issuance-failed-before-submission");
+            throw new InvalidOperationException("QA provisioning stopped before invitation submission; reconcile the operation.");
         }
 
         // Persist before submission: a transport timeout cannot prove that the message was not accepted.
@@ -95,27 +87,30 @@ public sealed class QaProvisioner(
             $"?ngsw-bypass=true#userId={user.Id:D}&token={token}";
         try
         {
+            if (approval is not null && QaProductionGate.Read(options, timeProvider.GetUtcNow()) != approval)
+                throw new InvalidOperationException();
             await emailSender.SendAsync(targetEmail, user.DisplayName,
                 "Acesso de teste QA do Finance Control",
                 AuthEmailTemplates.QaInvitation(user.DisplayName, link,
-                    QaProvisioningOptions.InvitationLifetimeMinutes), cancellationToken);
+                    Math.Max(1, (int)Math.Ceiling((expires - timeProvider.GetUtcNow()).TotalMinutes))), cancellationToken);
+            if (approval is not null && (QaProductionGate.Read(options, timeProvider.GetUtcNow()) != approval ||
+                !QaProductionGate.Mark(options, operation, "ready", approval)))
+                throw new InvalidOperationException();
         }
-        catch (Exception exception)
+        catch (Exception)
         {
-            logger.LogWarning("QA invitation submission is uncertain. Operation {OperationId}; error type {ErrorType}.",
-                operationId, exception.GetType().Name);
+            if (approval is not null) QaProductionGate.Mark(options, operation, "revoked");
+            Audit(operationId, "host-local", "submission-uncertain-or-closed");
             throw new InvalidOperationException(
-                "QA invitation submission is uncertain. Preserve the account and reconcile the mailbox before retrying.");
+                "QA invitation submission is uncertain or closed. Reconcile the operation; do not resend.");
         }
-        logger.LogInformation(
-            "QA invitation submitted. Actor host-local; operation {OperationId}; target {TargetEmail}; submitted at {SubmittedAt}.",
-            operationId, targetEmail, timeProvider.GetUtcNow());
-        return new QaProvisioningReceipt(operationId, targetEmail, now);
+        Audit(operationId, "host-local", "submitted");
+        return new QaProvisioningReceipt(operationId, now);
     }
 
     public async Task<ApplicationUser?> ConsumeAsync(Guid userId, string? token)
     {
-        EnsureProvisioningIsAllowed(optionsAccessor.Value);
+        if (!CanClaim(userId)) return null;
         if (userId == Guid.Empty || token is null || token.Length != 43 ||
             token.Any(character => !char.IsAsciiLetterOrDigit(character) && character is not '-' and not '_'))
             return null;
@@ -150,13 +145,36 @@ public sealed class QaProvisioner(
             dbContext.UserTokens.Remove(storedToken!);
             await dbContext.SaveChangesAsync();
         }
-        logger.LogInformation("QA invitation consumed. Operation {OperationId}; consumed at {ConsumedAt}.",
-            verifier.OperationId, timeProvider.GetUtcNow());
         return user;
     }
 
     internal static string HashToken(string token) =>
         Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(token)));
+
+    internal bool CanClaim(Guid userId)
+    {
+        var options = optionsAccessor.Value;
+        if (hostEnvironment.IsEnvironment("QA") && options.Enabled) return true;
+        var approval = hostEnvironment.IsProduction() ? QaProductionGate.Read(options, timeProvider.GetUtcNow()) : null;
+        return approval is not null && approval.OperationId == userId && dbContext.Database.IsRelational() &&
+            QaProductionGate.IsReady(options, approval);
+    }
+
+    internal async Task<bool> CanLandAsync(CancellationToken cancellationToken)
+    {
+        var options = optionsAccessor.Value;
+        if (hostEnvironment.IsEnvironment("QA") && options.Enabled) return true;
+        var approval = hostEnvironment.IsProduction() ? QaProductionGate.Read(options, timeProvider.GetUtcNow()) : null;
+        if (approval is null || !dbContext.Database.IsRelational()) return false;
+        if (QaProductionGate.IsUnspent(options, approval.OperationId)) return true;
+        if (!QaProductionGate.IsReady(options, approval)) return false;
+        return await dbContext.Users.AnyAsync(user => user.Id == approval.OperationId && !user.EmailConfirmed,
+            cancellationToken);
+    }
+
+    internal void Audit(string operationId, string actor, string outcome) => logger.LogInformation(
+        "QA invitation operation {OperationId}; actor {Actor}; outcome {Outcome}; UTC {Timestamp}.",
+        operationId, actor, outcome, timeProvider.GetUtcNow());
 
     private void EnsureProvisioningIsAllowed(QaProvisioningOptions options)
     {
@@ -192,7 +210,6 @@ public sealed class QaProvisioner(
 
 public sealed record QaProvisioningReceipt(
     string OperationId,
-    string TargetEmail,
     DateTimeOffset CreatedAt);
 
 internal sealed record QaInvitationVerifier(string OperationId, string TokenHash, DateTimeOffset ExpiresAt);
