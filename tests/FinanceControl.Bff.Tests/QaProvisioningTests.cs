@@ -1,5 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using FinanceControl.Bff.Auth;
@@ -18,7 +20,7 @@ namespace FinanceControl.Bff.Tests;
 public sealed class QaProvisioningTests
 {
     [Fact]
-    public async Task Invitation_ContainsNoPassword_AndPersistsOnlyVerifier()
+    public async Task RenderedInvitation_BypassesAngularWorker_AndKeepsCredentialInFragment()
     {
         using var factory = new BffApplicationFactory("QA");
         await using var scope = factory.Services.CreateAsyncScope();
@@ -70,7 +72,7 @@ public sealed class QaProvisioningTests
     }
 
     [Fact]
-    public async Task LandingPage_UsesPrivateHeaders_AndRedirectsToDashboardAfterClaim()
+    public async Task LandingPage_EmitsLfScriptMatchingStrictCsp_AndRedirectsToDashboardAfterClaim()
     {
         using var factory = new BffApplicationFactory("QA");
         var invitation = await ProvisionAsync(factory);
@@ -83,7 +85,15 @@ public sealed class QaProvisioningTests
         Assert.True(response.Headers.CacheControl!.NoStore);
         Assert.Equal("no-referrer", response.Headers.GetValues("Referrer-Policy").Single());
         Assert.Contains("location.replace('/dashboard')", html, StringComparison.Ordinal);
-        Assert.DoesNotContain(invitation.Token, html, StringComparison.Ordinal);
+        Assert.False(html.Contains(invitation.Token, StringComparison.Ordinal));
+        var scripts = Regex.Matches(html, "<script>(?<body>.*?)</script>", RegexOptions.Singleline);
+        var script = Assert.Single(scripts).Groups["body"].Value;
+        Assert.Contains('\n', script);
+        Assert.DoesNotContain('\r', script);
+        var browserScript = script.Replace("\r\n", "\n").Replace('\r', '\n');
+        var hash = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(browserScript)));
+        Assert.Equal($"default-src 'none'; script-src 'sha256-{hash}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            Assert.Single(response.Headers.GetValues("Content-Security-Policy")));
     }
 
     [Fact]
@@ -205,10 +215,14 @@ public sealed class QaProvisioningTests
     {
         var match = Regex.Match(html, "href=\"(?<link>[^\"]+)\"");
         Assert.True(match.Success);
-        var link = new Uri(WebUtility.HtmlDecode(match.Groups["link"].Value));
-        Assert.Empty(link.Query);
+        Assert.True(Uri.TryCreate(WebUtility.HtmlDecode(match.Groups["link"].Value), UriKind.Absolute, out var link));
+        Assert.True(link.GetLeftPart(UriPartial.Query) == "https://localhost/api/v1/auth/qa-access?ngsw-bypass=true",
+            "Only the public worker bypass may appear before the credential fragment.");
         var fragment = QueryHelpers.ParseQuery(link.Fragment.TrimStart('#'));
-        return new QaAccessRequest(Guid.Parse(fragment["userId"].Single()!), fragment["token"].Single()!);
+        Assert.True(fragment.Count == 2 && fragment["userId"].Count == 1 && fragment["token"].Count == 1);
+        Assert.True(Guid.TryParse(fragment["userId"][0], out var userId));
+        Assert.True(fragment["token"][0]?.Length == 43);
+        return new QaAccessRequest(userId, fragment["token"][0]!);
     }
 
     private static Task<HttpResponseMessage> ClaimAsync(HttpClient client, QaAccessRequest invitation,

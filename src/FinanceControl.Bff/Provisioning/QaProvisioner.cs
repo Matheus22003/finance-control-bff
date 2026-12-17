@@ -92,7 +92,7 @@ public sealed class QaProvisioner(
 
         // Persist before submission: a transport timeout cannot prove that the message was not accepted.
         var link = $"{publicBaseUrl.GetLeftPart(UriPartial.Authority)}/api/v1/auth/qa-access" +
-            $"#userId={user.Id:D}&token={token}";
+            $"?ngsw-bypass=true#userId={user.Id:D}&token={token}";
         try
         {
             await emailSender.SendAsync(targetEmail, user.DisplayName,

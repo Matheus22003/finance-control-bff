@@ -23,7 +23,9 @@ public static class QaAccessEndpoints
     private static IResult LandingPage(HttpContext context)
     {
         SetPrivateHeaders(context);
-        var scriptHash = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(ClaimScript)));
+        // HTML parsing normalizes line endings before checking the inline script's CSP hash.
+        var script = ClaimScript.ReplaceLineEndings("\n");
+        var scriptHash = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(script)));
         context.Response.Headers["Content-Security-Policy"] =
             $"default-src 'none'; script-src 'sha256-{scriptHash}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
         return Results.Content("<!doctype html><html lang=\"pt-BR\"><head>" +
@@ -31,7 +33,7 @@ public static class QaAccessEndpoints
             "<title>Convite QA</title></head><body><h1>Acesso de teste QA</h1>" +
             "<p id=\"status\">Confirme para validar esta caixa e entrar na conta QA.</p>" +
             "<button type=\"button\" id=\"claim\" disabled>Confirmar acesso QA</button>" +
-            $"<script>{ClaimScript}</script></body></html>", "text/html; charset=utf-8");
+            $"<script>{script}</script></body></html>", "text/html; charset=utf-8");
     }
 
     private static async Task<IResult> Claim(QaAccessRequest request, HttpContext context,
