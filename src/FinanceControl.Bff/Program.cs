@@ -443,10 +443,8 @@ builder.Services.AddOpenApi(options =>
     });
 });
 
-builder.Services.Configure<ForwardedHeadersOptions>(options =>
-{
-    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
-});
+builder.Services.PostConfigure<ForwardedHeadersOptions>(options =>
+    ReverseProxyConfiguration.Configure(builder.Configuration, options));
 
 var app = builder.Build();
 
