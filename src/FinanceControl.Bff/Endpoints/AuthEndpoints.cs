@@ -627,7 +627,7 @@ public static class AuthEndpoints
         return Results.NoContent();
     }
 
-    private static async Task<IResult> CreateSessionResponse(HttpContext context, ApplicationUser user,
+    internal static async Task<IResult> CreateSessionResponse(HttpContext context, ApplicationUser user,
         BffDbContext dbContext, TokenService tokenService, RefreshTokenService refreshTokenService,
         AuthSessionOptions options, DateTimeOffset now)
     {

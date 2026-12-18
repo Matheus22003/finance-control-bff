@@ -12,6 +12,7 @@ using FinanceControl.Bff.OpenApi;
 using FinanceControl.Bff.Notifications;
 using FinanceControl.Bff.Observability;
 using FinanceControl.Bff.Persistence;
+using FinanceControl.Bff.Provisioning;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
@@ -28,7 +29,26 @@ using Scalar.AspNetCore;
 using System.Threading.RateLimiting;
 using WebPush;
 
+if (args.Length > 0 && args[0] == "--reconcile-qa2-email")
+{
+    var success = false;
+    if (args.Length == 2 && Guid.TryParseExact(args[1], "D", out var operation))
+    {
+        var command = WebApplication.CreateBuilder(Array.Empty<string>());
+        if (command.Environment.IsProduction())
+            success = QaDispatchReconciliation.Run(
+                command.Configuration.GetSection("EmailDispatch").Get<EmailDispatchOptions>() ?? new(),
+                command.Configuration["QaProvisioning:AuthorizationDirectory"] ?? string.Empty,
+                command.Configuration["QaProvisioning:AcceptancePublicKey"] ?? string.Empty, operation);
+    }
+    Console.WriteLine(success ? "qa2-reconciliation-complete" : "qa2-reconciliation-refused");
+    Environment.ExitCode = success ? 0 : 1;
+    return;
+}
+
 var builder = WebApplication.CreateBuilder(args);
+var runQaProvisioning = args.Any(argument =>
+    string.Equals(argument, "--provision-qa2", StringComparison.OrdinalIgnoreCase));
 
 builder.Services.AddProblemDetails(options =>
 {
@@ -66,6 +86,7 @@ builder.Services
     .AddTokenProvider<Microsoft.AspNetCore.Identity.DataProtectorTokenProvider<ApplicationUser>>(
         Microsoft.AspNetCore.Identity.TokenOptions.DefaultProvider);
 builder.Services.AddScoped<BffDatabaseInitializer>();
+builder.Services.AddScoped<QaProvisioner>();
 
 builder.Services.Configure<Microsoft.AspNetCore.Identity.DataProtectionTokenProviderOptions>(options =>
 {
@@ -160,6 +181,17 @@ builder.Services
              .IsValid(options.FriendEmail) &&
          options.FriendPassword.Length >= 8),
         "DemoUser friend credentials must both be empty or contain a valid email and password.")
+    .ValidateOnStart();
+
+builder.Services
+    .AddOptions<QaProvisioningOptions>()
+    .Bind(builder.Configuration.GetSection(QaProvisioningOptions.SectionName))
+    .Validate(options => !options.Enabled || options.HasValidTargetEmail,
+        "QaProvisioning:TargetEmail must satisfy the public email policy when provisioning is enabled.")
+    .Validate(options => !options.Enabled || !string.IsNullOrWhiteSpace(options.DisplayName),
+        "QaProvisioning:DisplayName must be configured when provisioning is enabled.")
+    .Validate(options => !options.Enabled || options.HasValidPublicBaseUrl,
+        "QaProvisioning:PublicBaseUrl must be an HTTPS URL when provisioning is enabled.")
     .ValidateOnStart();
 
 builder.Services
@@ -448,6 +480,18 @@ builder.Services.PostConfigure<ForwardedHeadersOptions>(options =>
 
 var app = builder.Build();
 
+if (runQaProvisioning)
+{
+    await using var provisioningScope = app.Services.CreateAsyncScope();
+    var receipt = await provisioningScope.ServiceProvider
+        .GetRequiredService<QaProvisioner>()
+        .ProvisionAsync();
+    Console.WriteLine(
+        $"QA provisioning succeeded. Operation {receipt.OperationId}; " +
+        $"created at {receipt.CreatedAt:O}. Invitation submitted; mailbox receipt remains unverified.");
+    return;
+}
+
 if (!builder.Configuration.GetValue<bool>("Testing:SkipDatabaseInitialization"))
 {
     await using var scope = app.Services.CreateAsyncScope();
@@ -521,6 +565,11 @@ app.MapHealthChecks("/health", new HealthCheckOptions
 
 var apiV1 = app.MapGroup("/api/v1");
 apiV1.MapAuthEndpoints();
+if ((app.Environment.IsEnvironment("QA") || app.Environment.IsProduction()) &&
+    app.Configuration.GetValue<bool>("QaProvisioning:Enabled"))
+{
+    apiV1.MapQaAccessEndpoints();
+}
 apiV1.MapDashboardEndpoints();
 apiV1.MapAiEndpoints();
 apiV1.MapFinanceEndpoints();

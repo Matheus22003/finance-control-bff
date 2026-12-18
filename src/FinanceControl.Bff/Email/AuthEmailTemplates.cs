@@ -20,6 +20,14 @@ public static class AuthEmailTemplates
         resetLink,
         "Este link expira em 2 horas. Se você não solicitou a alteração, ignore esta mensagem.");
 
+    public static string QaInvitation(string displayName, string claimLink, int lifetimeMinutes) => Layout(
+        "Acesso de teste QA",
+        $"Olá, {WebUtility.HtmlEncode(displayName)}!",
+        "Abra o convite e confirme o acesso para validar esta caixa e entrar na conta de teste QA.",
+        "Abrir convite QA",
+        claimLink,
+        $"O convite expira em {lifetimeMinutes} minutos e permite um único acesso. Não encaminhe esta mensagem.");
+
     public static string EmailChange(string displayName, string newEmail, string confirmationLink) => Layout(
         "Confirme seu novo e-mail",
         $"Olá, {WebUtility.HtmlEncode(displayName)}!",
