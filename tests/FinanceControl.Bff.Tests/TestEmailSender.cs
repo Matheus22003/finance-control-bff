@@ -3,7 +3,7 @@ using FinanceControl.Bff.Email;
 
 namespace FinanceControl.Bff.Tests;
 
-public sealed class TestEmailSender : IApplicationEmailSender
+public sealed class TestEmailSender : IApplicationEmailSender, IQaInvitationSender
 {
     private readonly ConcurrentQueue<SentEmail> _messages = new();
 
@@ -14,6 +14,9 @@ public sealed class TestEmailSender : IApplicationEmailSender
     public Exception? FailureException { get; set; }
 
     public Func<CancellationToken, Task>? BeforeSendAsync { get; set; }
+
+    Task IQaInvitationSender.SendInvitationAsync(Guid operation, string address, string name, string subject, string html,
+        CancellationToken cancellationToken) => SendAsync(address, name, subject, html, cancellationToken);
 
     public async Task SendAsync(
         string recipientAddress,

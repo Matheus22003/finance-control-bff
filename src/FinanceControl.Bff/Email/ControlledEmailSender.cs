@@ -7,7 +7,7 @@ public sealed class EmailDeliveryUncertainException(Exception innerException)
 // Decorates the single application interface: password reset, email change,
 // notification delivery and the outbox all share the same admission barrier.
 public sealed class ControlledEmailSender(
-    IApplicationEmailSender sender, EmailDispatchController controller) : IApplicationEmailSender
+    IApplicationEmailSender sender, EmailDispatchController controller) : IApplicationEmailSender, IQaInvitationSender
 {
     public async Task SendAsync(string recipientAddress, string recipientName,
         string subject, string htmlBody, CancellationToken cancellationToken)
@@ -31,6 +31,19 @@ public sealed class ControlledEmailSender(
             // acceptance. Leave a durable unresolved entry; never retry blindly.
             throw new EmailDeliveryUncertainException(exception);
         }
+    }
+
+    async Task IQaInvitationSender.SendInvitationAsync(Guid qaOperation, string address, string name,
+        string subject, string html, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (sender is not IQaEmailTransport transport) throw new InvalidOperationException("QA transport unsupported.");
+        using var admission = controller.TryBeginQa(qaOperation, transport.Transport)
+            ?? throw new EmailDispatchPausedException();
+        // Any exception preserves this specific admission. Only the transport's independent
+        // positive acceptance evidence may close an uncertain QA operation later.
+        await transport.SendQaAsync(admission.QaCorrelation, address, name, subject, html, cancellationToken);
+        admission.Complete();
     }
 
     private static bool IsDefiniteRejection(EmailDeliveryException exception) =>

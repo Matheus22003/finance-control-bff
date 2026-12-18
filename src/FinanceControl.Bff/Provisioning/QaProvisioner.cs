@@ -89,10 +89,15 @@ public sealed class QaProvisioner(
         {
             if (approval is not null && QaProductionGate.Read(options, timeProvider.GetUtcNow()) != approval)
                 throw new InvalidOperationException();
-            await emailSender.SendAsync(targetEmail, user.DisplayName,
-                "Acesso de teste QA do Finance Control",
-                AuthEmailTemplates.QaInvitation(user.DisplayName, link,
-                    Math.Max(1, (int)Math.Ceiling((expires - timeProvider.GetUtcNow()).TotalMinutes))), cancellationToken);
+            const string subject = "Acesso de teste QA do Finance Control";
+            var html = AuthEmailTemplates.QaInvitation(user.DisplayName, link,
+                Math.Max(1, (int)Math.Ceiling((expires - timeProvider.GetUtcNow()).TotalMinutes)));
+            if (approval is not null)
+            {
+                if (emailSender is not IQaInvitationSender sender) throw new InvalidOperationException();
+                await sender.SendInvitationAsync(operation, targetEmail, user.DisplayName, subject, html, cancellationToken);
+            }
+            else await emailSender.SendAsync(targetEmail, user.DisplayName, subject, html, cancellationToken);
             if (approval is not null && (QaProductionGate.Read(options, timeProvider.GetUtcNow()) != approval ||
                 !QaProductionGate.Mark(options, operation, "ready", approval)))
                 throw new InvalidOperationException();

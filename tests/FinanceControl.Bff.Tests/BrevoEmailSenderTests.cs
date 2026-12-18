@@ -42,6 +42,20 @@ public sealed class BrevoEmailSenderTests
         Assert.Equal("person@example.com", payload.RootElement.GetProperty("to")[0].GetProperty("email").GetString());
         Assert.Equal("Confirm your account", payload.RootElement.GetProperty("subject").GetString());
         Assert.Equal("<strong>Confirm</strong>", payload.RootElement.GetProperty("htmlContent").GetString());
+        Assert.False(payload.RootElement.TryGetProperty("tags", out _));
+    }
+
+    [Fact]
+    public async Task QaSubmissionUsesTheBrevoTransactionalTag()
+    {
+        var handler = new RecordingHandler();
+        using var client = new HttpClient(handler) { BaseAddress = new Uri("https://api.brevo.com/v3/") };
+        IQaEmailTransport sender = new BrevoEmailSender(client, Options.Create(new EmailOptions
+        { FromAddress = "sender@example.com", FromName = "Synthetic", ApiKey = "synthetic" }));
+        var tag = $"fcqa2-{Guid.NewGuid():N}";
+        await sender.SendQaAsync(tag, "recipient@example.com", "Synthetic", "test", "test", default);
+        using var payload = JsonDocument.Parse(handler.Body!);
+        Assert.Equal(tag, Assert.Single(payload.RootElement.GetProperty("tags").EnumerateArray()).GetString());
     }
 
     [Theory]

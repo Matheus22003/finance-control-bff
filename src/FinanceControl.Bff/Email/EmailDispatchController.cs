@@ -16,7 +16,7 @@ public sealed record EmailDispatchStatus(
 
 // One instance and one durable journal per BFF replica. No payloads or credentials
 // belong here. A crash/unknown delivery requires operator reconciliation, not retry.
-public sealed class EmailDispatchController : IDisposable
+public sealed partial class EmailDispatchController : IDisposable
 {
     private readonly object _sync = new();
     private readonly EmailDispatchOptions _options;
@@ -27,7 +27,9 @@ public sealed class EmailDispatchController : IDisposable
     private string? _fault;
     private bool _disposed;
 
-    public EmailDispatchController(IOptions<EmailDispatchOptions> options)
+    public EmailDispatchController(IOptions<EmailDispatchOptions> options) : this(options, false) { }
+
+    internal EmailDispatchController(IOptions<EmailDispatchOptions> options, bool reconcileOnly)
     {
         _options = options.Value;
         try
@@ -45,9 +47,9 @@ public sealed class EmailDispatchController : IDisposable
             var created = false;
             try
             {
-                _journal = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite,
+                _journal = new FileStream(path, reconcileOnly ? FileMode.Open : FileMode.CreateNew, FileAccess.ReadWrite,
                     FileShare.None, 4096, FileOptions.WriteThrough);
-                created = true;
+                created = !reconcileOnly;
             }
             catch (IOException) when (File.Exists(path))
             {
@@ -100,7 +102,12 @@ public sealed class EmailDispatchController : IDisposable
         }
     }
 
-    public Operation? TryBegin(string kind)
+    public Operation? TryBegin(string kind) => Begin(kind, null, null);
+
+    internal Operation? TryBeginQa(Guid operation, string transport) =>
+        operation != Guid.Empty && transport is "smtp" or "brevo" ? Begin("delivery", operation, transport) : null;
+
+    private Operation? Begin(string kind, Guid? qaOperation, string? transport)
     {
         if (kind is not ("outbox" or "delivery")) throw new ArgumentOutOfRangeException(nameof(kind));
         lock (_sync)
@@ -111,7 +118,7 @@ public sealed class EmailDispatchController : IDisposable
                 return null;
 
             var id = Guid.NewGuid();
-            _entries.Add(id, new(id, kind, signal.Generation!, null));
+            _entries.Add(id, new(id, kind, signal.Generation!, qaOperation, transport));
             // Flush admission BEFORE any claim or provider request.
             try { Persist(); }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -227,7 +234,9 @@ public sealed class EmailDispatchController : IDisposable
     private static extern int Close(int fd);
 
     private sealed record JournalData(int Version, JournalEntry[] Entries);
-    private sealed record JournalEntry(Guid Id, string Kind, string Generation, Guid? Reference);
+    private sealed record JournalEntry(Guid Id, string Kind, string Generation, Guid? Reference,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        string? QaTransport = null);
 
     public sealed class Operation : IDisposable
     {
@@ -237,6 +246,7 @@ public sealed class EmailDispatchController : IDisposable
         private bool _disposed;
 
         internal Operation(EmailDispatchController owner, Guid id) { _owner = owner; _id = id; }
+        internal string QaCorrelation => $"fcqa2-{_id:N}";
         public void SetOutboxReference(Guid id) => _owner.SetReference(_id, id);
         public void Complete() => _completed = true;
         public void Dispose()

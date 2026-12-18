@@ -29,6 +29,23 @@ using Scalar.AspNetCore;
 using System.Threading.RateLimiting;
 using WebPush;
 
+if (args.Length > 0 && args[0] == "--reconcile-qa2-email")
+{
+    var success = false;
+    if (args.Length == 2 && Guid.TryParseExact(args[1], "D", out var operation))
+    {
+        var command = WebApplication.CreateBuilder(Array.Empty<string>());
+        if (command.Environment.IsProduction())
+            success = QaDispatchReconciliation.Run(
+                command.Configuration.GetSection("EmailDispatch").Get<EmailDispatchOptions>() ?? new(),
+                command.Configuration["QaProvisioning:AuthorizationDirectory"] ?? string.Empty,
+                command.Configuration["QaProvisioning:AcceptancePublicKey"] ?? string.Empty, operation);
+    }
+    Console.WriteLine(success ? "qa2-reconciliation-complete" : "qa2-reconciliation-refused");
+    Environment.ExitCode = success ? 0 : 1;
+    return;
+}
+
 var builder = WebApplication.CreateBuilder(args);
 var runQaProvisioning = args.Any(argument =>
     string.Equals(argument, "--provision-qa2", StringComparison.OrdinalIgnoreCase));
