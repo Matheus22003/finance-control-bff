@@ -12,6 +12,7 @@ using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 
 namespace FinanceControl.Bff.Tests;
 
@@ -108,18 +109,27 @@ public sealed class QaProvisioningPostgresTests
         using var parent = window.CreateFactory(new FailBeforeCommit());
         var transport = new RejectingTransport();
         using var factory = parent.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+        {
+            // Model the one-off host: no server worker may admit outbox work during issuance.
+            foreach (var worker in services.Where(x => x.ServiceType == typeof(IHostedService) &&
+                x.ImplementationType == typeof(ConfirmationEmailOutboxWorker)).ToArray()) services.Remove(worker);
             services.AddSingleton<IApplicationEmailSender>(provider =>
-                new ControlledEmailSender(transport, provider.GetRequiredService<EmailDispatchController>()))));
+                new ControlledEmailSender(transport, provider.GetRequiredService<EmailDispatchController>()));
+        }));
         using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
             { BaseAddress = new Uri("https://localhost"), HandleCookies = false });
         await using var scope = factory.Services.CreateAsyncScope();
         var provisioner = scope.ServiceProvider.GetRequiredService<QaProvisioner>();
-        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => provisioner.ProvisionAsync());
-        Assert.Contains("rejected by the transport", refusal.Message);
+        Assert.IsType<ControlledEmailSender>(scope.ServiceProvider.GetRequiredService<IApplicationEmailSender>());
         var dispatch = scope.ServiceProvider.GetRequiredService<EmailDispatchController>();
+        Assert.Null(dispatch.GetStatus().Fault);
+        Assert.Equal("Running", dispatch.GetStatus().State);
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => provisioner.ProvisionAsync());
+        Assert.Single(transport.Attempts);
+        Assert.True(File.Exists(Path.Combine(parent.DispatchDirectory, $"qa2-{window.OperationId:N}.rejection.json")));
+        Assert.Contains("rejected by the transport", refusal.Message);
         Assert.Equal(0, dispatch.GetStatus().Unresolved);
         Assert.Equal("Running", dispatch.GetStatus().State);
-        Assert.True(File.Exists(Path.Combine(parent.DispatchDirectory, $"qa2-{window.OperationId:N}.rejection.json")));
 
         var html = Assert.Single(transport.Attempts);
         var start = html.IndexOf("href=\"", StringComparison.Ordinal) + 6;
