@@ -49,7 +49,12 @@ public sealed class SmtpEmailSender(IOptions<EmailOptions> options) : IApplicati
                 await client.AuthenticateAsync(_options.UserName, _options.Password, cancellationToken);
             }
 
-            await client.SendAsync(message, cancellationToken);
+            try { await client.SendAsync(message, cancellationToken); }
+            catch (SmtpCommandException ex) when (correlation is not null && (int)ex.StatusCode is >= 500 and <= 599 &&
+                ex.ErrorCode is SmtpErrorCode.SenderNotAccepted or SmtpErrorCode.RecipientNotAccepted or SmtpErrorCode.MessageNotAccepted)
+            {
+                throw new QaSubmissionRejectedException("smtp", ex.ErrorCode.ToString(), (int)ex.StatusCode);
+            }
             await client.DisconnectAsync(true, cancellationToken);
         }
         catch (SmtpCommandException exception)

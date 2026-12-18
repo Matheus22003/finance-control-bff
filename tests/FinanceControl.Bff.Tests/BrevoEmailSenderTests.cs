@@ -95,6 +95,25 @@ public sealed class BrevoEmailSenderTests
         Assert.Equal(TimeSpan.FromMinutes(7), exception.RetryDelay);
     }
 
+    [Theory]
+    [InlineData(400, "invalid_parameter", true)]
+    [InlineData(400, "missing_parameter", true)]
+    [InlineData(400, "bad_request", false)]
+    [InlineData(408, "invalid_parameter", false)]
+    [InlineData(429, "invalid_parameter", false)]
+    [InlineData(503, "invalid_parameter", false)]
+    public async Task QaRecognizesOnlyDocumentedRequestValidation(int status, string code, bool rejection)
+    {
+        using var client = new HttpClient(new RecordingHandler((HttpStatusCode)status) { ValidationCode = code })
+        { BaseAddress = new Uri("https://api.brevo.com/v3/") };
+        IQaEmailTransport sender = new BrevoEmailSender(client, Options.Create(new EmailOptions
+        { FromAddress = "sender@example.com", FromName = "Synthetic", ApiKey = "synthetic" }));
+        var error = await Record.ExceptionAsync(() => sender.SendQaAsync("fcqa2-test", "recipient@example.com",
+            "Synthetic", "test", "test", default));
+        Assert.NotNull(error);
+        Assert.Equal(rejection, error is QaSubmissionRejectedException);
+    }
+
     private sealed class RecordingHandler : HttpMessageHandler
     {
         private readonly HttpStatusCode _statusCode;
@@ -112,6 +131,7 @@ public sealed class BrevoEmailSenderTests
         public Uri? RequestUri { get; private set; }
         public string? ApiKey { get; private set; }
         public string? Body { get; private set; }
+        public string? ValidationCode { get; init; }
 
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
@@ -124,7 +144,8 @@ public sealed class BrevoEmailSenderTests
 
             var response = new HttpResponseMessage(_statusCode)
             {
-                Content = new StringContent("{\"messageId\":\"test\"}")
+                Content = ValidationCode is null ? new StringContent("{\"messageId\":\"test\"}")
+                    : new StringContent(JsonSerializer.Serialize(new { code = ValidationCode }), System.Text.Encoding.UTF8, "application/json")
             };
             if (_retryAfter is { } retryAfter)
             {

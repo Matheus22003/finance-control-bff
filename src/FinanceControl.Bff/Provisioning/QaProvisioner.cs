@@ -95,12 +95,17 @@ public sealed class QaProvisioner(
             if (approval is not null)
             {
                 if (emailSender is not IQaInvitationSender sender) throw new InvalidOperationException();
-                await sender.SendInvitationAsync(operation, targetEmail, user.DisplayName, subject, html, cancellationToken);
+                await sender.SendInvitationAsync(operation, options.AuthorizationDirectory, targetEmail, user.DisplayName, subject, html, cancellationToken);
             }
             else await emailSender.SendAsync(targetEmail, user.DisplayName, subject, html, cancellationToken);
             if (approval is not null && (QaProductionGate.Read(options, timeProvider.GetUtcNow()) != approval ||
                 !QaProductionGate.Mark(options, operation, "ready", approval)))
                 throw new InvalidOperationException();
+        }
+        catch (QaSubmissionRejectedException)
+        {
+            Audit(operationId, "host-local", "submission-rejected");
+            throw new InvalidOperationException("QA invitation was rejected by the transport; do not resend.");
         }
         catch (Exception)
         {

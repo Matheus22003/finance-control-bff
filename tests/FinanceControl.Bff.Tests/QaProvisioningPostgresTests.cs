@@ -2,10 +2,12 @@ using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using FinanceControl.Bff.Email;
 using FinanceControl.Bff.Endpoints;
 using FinanceControl.Bff.Persistence;
 using FinanceControl.Bff.Provisioning;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -97,6 +99,54 @@ public sealed class QaProvisioningPostgresTests
         Assert.Equal(HttpStatusCode.NotFound, landing.StatusCode);
         await AssertIssuanceRefusedAsync(restarted);
         Assert.Empty(restarted.Services.GetRequiredService<TestEmailSender>().Messages);
+    }
+
+    [PostgresFact]
+    public async Task DefinitiveRejection_RevokesEvenTheExactInvitationAndUnblocksDispatch()
+    {
+        using var window = new ProductionWindow();
+        using var parent = window.CreateFactory(new FailBeforeCommit());
+        var transport = new RejectingTransport();
+        using var factory = parent.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+            services.AddSingleton<IApplicationEmailSender>(provider =>
+                new ControlledEmailSender(transport, provider.GetRequiredService<EmailDispatchController>()))));
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+            { BaseAddress = new Uri("https://localhost"), HandleCookies = false });
+        await using var scope = factory.Services.CreateAsyncScope();
+        var provisioner = scope.ServiceProvider.GetRequiredService<QaProvisioner>();
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => provisioner.ProvisionAsync());
+        Assert.Contains("rejected by the transport", refusal.Message);
+        var dispatch = scope.ServiceProvider.GetRequiredService<EmailDispatchController>();
+        Assert.Equal(0, dispatch.GetStatus().Unresolved);
+        Assert.Equal("Running", dispatch.GetStatus().State);
+        Assert.True(File.Exists(Path.Combine(parent.DispatchDirectory, $"qa2-{window.OperationId:N}.rejection.json")));
+
+        var html = Assert.Single(transport.Attempts);
+        var start = html.IndexOf("href=\"", StringComparison.Ordinal) + 6;
+        var end = html.IndexOf('"', start);
+        var fragment = QueryHelpers.ParseQuery(new Uri(WebUtility.HtmlDecode(html[start..end])).Fragment.TrimStart('#'));
+        using var claim = await ClaimAsync(client,
+            new QaAccessRequest(Guid.Parse(fragment["userId"].Single()!), fragment["token"].Single()!));
+        Assert.Equal(HttpStatusCode.BadRequest, claim.StatusCode);
+        Assert.False(claim.Headers.Contains("Set-Cookie"));
+        using var landing = await client.GetAsync("/api/v1/auth/qa-access");
+        Assert.Equal(HttpStatusCode.NotFound, landing.StatusCode);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => provisioner.ProvisionAsync());
+        Assert.Single(transport.Attempts);
+    }
+
+    private sealed class RejectingTransport : IApplicationEmailSender, IQaEmailTransport
+    {
+        public string Transport => "smtp";
+        public List<string> Attempts { get; } = [];
+        public Task SendAsync(string address, string name, string subject, string html, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException();
+        public Task SendQaAsync(string correlation, string address, string name, string subject, string html,
+            CancellationToken cancellationToken)
+        {
+            Attempts.Add(html);
+            throw new QaSubmissionRejectedException("smtp", "MessageNotAccepted", 550);
+        }
     }
 
     [PostgresFact]

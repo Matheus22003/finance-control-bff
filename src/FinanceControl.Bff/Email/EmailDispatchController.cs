@@ -247,6 +247,8 @@ public sealed partial class EmailDispatchController : IDisposable
 
         internal Operation(EmailDispatchController owner, Guid id) { _owner = owner; _id = id; }
         internal string QaCorrelation => $"fcqa2-{_id:N}";
+        internal bool RecordRejection(string authorizationDirectory, QaSubmissionRejectedException rejection) =>
+            _owner.RecordQaRejection(_id, authorizationDirectory, rejection);
         public void SetOutboxReference(Guid id) => _owner.SetReference(_id, id);
         public void Complete() => _completed = true;
         public void Dispose()

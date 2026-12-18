@@ -10,7 +10,86 @@ namespace FinanceControl.Bff.Tests;
 public sealed class QaDispatchReconciliationTests
 {
     [Fact]
-    public async Task SmtpTransmitsTheOpaqueMessageIdBeforeTheFinalReply()
+    public async Task ExplicitSmtpRejectionClosesOnlyTheQaAdmission()
+    {
+        using var f = new Fixture();
+        using var controller = f.Open();
+        f.Spend();
+        var sender = (IQaInvitationSender)new ControlledEmailSender(new RejectingSmtp(), controller);
+        await Assert.ThrowsAsync<QaSubmissionRejectedException>(() => sender.SendInvitationAsync(f.Operation, f.DirectoryPath,
+            "qa@example.com", "QA", "test", "synthetic", default));
+        Assert.Equal(0, controller.GetStatus().Unresolved);
+        Assert.True(File.Exists(Path.Combine(f.DirectoryPath, $"{f.Operation:N}.revoked")));
+        Assert.False(File.Exists(Path.Combine(f.DirectoryPath, $"{f.Operation:N}.ready")));
+        using var receipt = JsonDocument.Parse(File.ReadAllText(Path.Combine(f.DirectoryPath, $"qa2-{f.Operation:N}.rejection.json")));
+        Assert.Equal("rejected", receipt.RootElement.GetProperty("Outcome").GetString());
+        controller.Dispose();
+        f.Pause();
+        Assert.True(f.Run());
+        Assert.True(f.Run());
+    }
+
+    private sealed class RejectingSmtp : IApplicationEmailSender, IQaEmailTransport
+    {
+        public string Transport => "smtp";
+        public Task SendAsync(string address, string name, string subject, string html, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException();
+        public Task SendQaAsync(string correlation, string address, string name, string subject, string html, CancellationToken cancellationToken) =>
+            throw new QaSubmissionRejectedException("smtp", "MessageNotAccepted", 550);
+    }
+
+    [Fact]
+    public async Task RejectionReceiptSurvivesFailedRevocationAndInterruptedJournalWrite()
+    {
+        using var f = new Fixture();
+        f.Spend();
+        var revoked = Path.Combine(f.DirectoryPath, $"{f.Operation:N}.revoked");
+        Directory.CreateDirectory(revoked); // the marker cannot be written
+        using (var controller = f.Open())
+        {
+            var sender = (IQaInvitationSender)new ControlledEmailSender(new RejectingSmtp(), controller);
+            await Assert.ThrowsAsync<IOException>(() => sender.SendInvitationAsync(f.Operation, f.DirectoryPath,
+                "qa@example.com", "QA", "test", "synthetic", default));
+            Assert.Equal(1, controller.GetStatus().Unresolved);
+            Assert.Null(controller.TryBegin("delivery"));
+        }
+        var receiptPath = Path.Combine(f.DirectoryPath, $"qa2-{f.Operation:N}.rejection.json");
+        var receipt = File.ReadAllBytes(receiptPath);
+        var before = File.ReadAllBytes(f.Journal);
+        f.Pause();
+        Assert.False(f.Run());
+        Assert.Equal(before, File.ReadAllBytes(f.Journal));
+
+        Directory.Delete(revoked);
+        f.Revoke();
+        f.Save(f.Proof(Guid.NewGuid(), "smtp"));
+        Assert.False(f.Run()); // a competing acceptance cannot override the receipt
+        Assert.Equal(before, File.ReadAllBytes(f.Journal));
+        File.Delete(Path.Combine(f.DirectoryPath, $"{f.Operation:N}.acceptance.json"));
+        Assert.True(f.Run());
+        var after = File.ReadAllBytes(f.Journal);
+        Assert.Equal(before.Length, after.Length);
+        using (var journal = File.OpenWrite(f.Journal))
+        {
+            journal.Write(before);
+            journal.Position = 0;
+            journal.Write(after.AsSpan(0, 32));
+        }
+        Assert.True(f.Run());
+        Assert.True(f.Run());
+        Assert.Equal(after, File.ReadAllBytes(f.Journal));
+        Assert.Equal(receipt, File.ReadAllBytes(receiptPath));
+        Assert.False(File.Exists(Path.Combine(f.DirectoryPath, $"{f.Operation:N}.ready")));
+        using var reopened = f.Open();
+        Assert.Equal(0, reopened.GetStatus().Unresolved);
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(550, true)]
+    [InlineData(451, false)]
+    [InlineData(250, false)]
+    public async Task SmtpClassifiesOnlyPermanentSubmissionRejection(int finalStatus, bool rejected)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -30,8 +109,15 @@ public sealed class QaDispatchReconciliationTests
                 if (data)
                 {
                     if (line.StartsWith("Message-Id:", StringComparison.OrdinalIgnoreCase)) messageId = line[11..].Trim();
-                    if (line == ".") return messageId; // record accepted DATA, deliberately lose reply
+                    if (line == ".")
+                    {
+                        if (finalStatus == 0) return messageId;
+                        await writer.WriteLineAsync($"{finalStatus} Synthetic response");
+                        if (finalStatus != 250) return messageId;
+                        data = false;
+                    }
                 }
+                else if (line == "QUIT") return messageId; // acceptance observed, disconnect response lost
                 else if (line == "DATA")
                 {
                     data = true;
@@ -46,8 +132,9 @@ public sealed class QaDispatchReconciliationTests
         IQaEmailTransport smtp = new SmtpEmailSender(Options.Create(new EmailOptions
         { Host = "127.0.0.1", Port = port, FromAddress = "sender@example.com", FromName = "Synthetic" }));
         var id = $"fcqa2-{Guid.NewGuid():N}";
-        await Assert.ThrowsAsync<MailKit.Net.Smtp.SmtpProtocolException>(() => smtp.SendQaAsync(id, "recipient@example.com",
+        var error = await Record.ExceptionAsync(() => smtp.SendQaAsync(id, "recipient@example.com",
             "Synthetic", "test", "test", timeout.Token));
+        Assert.Equal(rejected, error is QaSubmissionRejectedException);
         Assert.Equal($"<{id}@finance-control.invalid>", await observation);
     }
 
@@ -61,7 +148,7 @@ public sealed class QaDispatchReconciliationTests
         using (var controller = f.Open())
         {
             var sender = (IQaInvitationSender)new ControlledEmailSender(provider, controller);
-            await Assert.ThrowsAsync<IOException>(() => sender.SendInvitationAsync(f.Operation,
+            await Assert.ThrowsAsync<IOException>(() => sender.SendInvitationAsync(f.Operation, f.DirectoryPath,
                 "qa@example.com", "QA", "test", "synthetic", default));
             Assert.Equal(1, controller.GetStatus().Unresolved);
         }
@@ -146,6 +233,7 @@ public sealed class QaDispatchReconciliationTests
         private readonly ECDsa _key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         private readonly Guid _generation = Guid.NewGuid();
         public Guid Operation { get; } = Guid.NewGuid();
+        public string DirectoryPath => _root;
         public string Journal => Path.Combine(_root, "dispatch-journal.json");
         private EmailDispatchOptions OptionsValue => new() { JournalPath = _root, ControlPath = Path.Combine(_root, "control.json") };
         public Fixture() => Signal("Running", _generation);
@@ -154,9 +242,10 @@ public sealed class QaDispatchReconciliationTests
         public void Pause() => Signal("Paused", Guid.NewGuid());
         public void Revoke()
         {
-            File.WriteAllText(Path.Combine(_root, $"{Operation:N}.spent"), "1");
+            Spend();
             File.WriteAllText(Path.Combine(_root, $"{Operation:N}.revoked"), "1");
         }
+        public void Spend() => File.WriteAllText(Path.Combine(_root, $"{Operation:N}.spent"), "1");
         public EmailDispatchController Open() => new(Options.Create(OptionsValue));
         public bool Run() => QaDispatchReconciliation.Run(OptionsValue, _root,
             Convert.ToBase64String(_key.ExportSubjectPublicKeyInfo()), Operation);

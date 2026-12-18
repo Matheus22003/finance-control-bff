@@ -33,17 +33,24 @@ public sealed class ControlledEmailSender(
         }
     }
 
-    async Task IQaInvitationSender.SendInvitationAsync(Guid qaOperation, string address, string name,
+    async Task IQaInvitationSender.SendInvitationAsync(Guid qaOperation, string authorizationDirectory, string address, string name,
         string subject, string html, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (sender is not IQaEmailTransport transport) throw new InvalidOperationException("QA transport unsupported.");
         using var admission = controller.TryBeginQa(qaOperation, transport.Transport)
             ?? throw new EmailDispatchPausedException();
-        // Any exception preserves this specific admission. Only the transport's independent
-        // positive acceptance evidence may close an uncertain QA operation later.
-        await transport.SendQaAsync(admission.QaCorrelation, address, name, subject, html, cancellationToken);
-        admission.Complete();
+        try
+        {
+            await transport.SendQaAsync(admission.QaCorrelation, address, name, subject, html, cancellationToken);
+            admission.Complete();
+        }
+        catch (QaSubmissionRejectedException rejection)
+        {
+            if (!admission.RecordRejection(authorizationDirectory, rejection))
+                throw new IOException("QA rejection closure requires local reconciliation.");
+            throw; // never report submission success or mark the invitation ready
+        }
     }
 
     private static bool IsDefiniteRejection(EmailDeliveryException exception) =>
