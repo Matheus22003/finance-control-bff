@@ -2,6 +2,8 @@
 
 [English](README.md) | **Português (Brasil)**
 
+[![CI](https://github.com/Matheus22003/finance-control-bff/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Matheus22003/finance-control-bff/actions/workflows/ci.yml)
+
 Backend for Frontend responsável pela autenticação, segurança, fachadas CRUD e agregação dos serviços Finance e Debt. Tanto o frontend web Angular quanto o app mobile Expo acessam somente este serviço.
 
 ## Posição na arquitetura
