@@ -41,6 +41,7 @@ builder.Services.AddProblemDetails(options =>
             CorrelationIdMiddleware.GetCorrelationId(context.HttpContext);
     };
 });
+builder.Services.AddExceptionHandler<BadHttpRequestExceptionHandler>();
 builder.Services.AddExceptionHandler<FinanceServiceExceptionHandler>();
 builder.Services.AddExceptionHandler<DebtServiceExceptionHandler>();
 builder.Services.AddExceptionHandler<AiProviderExceptionHandler>();
