@@ -8,6 +8,30 @@ public sealed class FinanceServiceClient(HttpClient httpClient) : IFinanceServic
     private const string FinanceBasePath = "/api/v1/finance";
     private const string AccountDataPath = "/api/v1/internal/account-data";
 
+    public async Task<ImportDraft> UploadPdfImportAsync(
+        Stream pdf, string kind, DateOnly? periodEnd, CancellationToken ct)
+    {
+        var path = BuildQuery(
+            $"{FinanceBasePath}/imports",
+            ("kind", kind),
+            ("periodEnd", periodEnd?.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)));
+        using var request = new HttpRequestMessage(HttpMethod.Post, path)
+        {
+            Content = new StreamContent(pdf)
+        };
+        request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/pdf");
+        return await ReadForJsonAsync<ImportDraft>(request, ct);
+    }
+
+    public Task<ImportDraft> GetPdfImportAsync(Guid id, CancellationToken ct) =>
+        SendForJsonAsync<ImportDraft>(HttpMethod.Get, $"{FinanceBasePath}/imports/{id}", null, ct);
+
+    public Task<ImportDraft> EditPdfImportAsync(Guid id, Guid itemId, ImportEditRequest request, CancellationToken ct) =>
+        SendForJsonAsync<ImportDraft>(HttpMethod.Put, $"{FinanceBasePath}/imports/{id}/items/{itemId}", request, ct);
+
+    public Task<ImportReceipt> ConfirmPdfImportAsync(Guid id, ImportConfirmRequest request, CancellationToken ct) =>
+        SendForJsonAsync<ImportReceipt>(HttpMethod.Post, $"{FinanceBasePath}/imports/{id}/confirm", request, ct);
+
     public Task DeleteAccountDataAsync(CancellationToken cancellationToken) =>
         SendWithoutResponseBodyAsync(
             HttpMethod.Delete,
@@ -370,6 +394,12 @@ public sealed class FinanceServiceClient(HttpClient httpClient) : IFinanceServic
             request.Content = JsonContent.Create(requestBody);
         }
 
+        return await ReadForJsonAsync<TResponse>(request, cancellationToken);
+    }
+
+    private async Task<TResponse> ReadForJsonAsync<TResponse>(
+        HttpRequestMessage request, CancellationToken cancellationToken)
+    {
         using var response = await SendAsync(request, cancellationToken);
         return await UpstreamResponseReader.ReadRequiredJsonAsync<TResponse>(
             response,
@@ -407,9 +437,13 @@ public sealed class FinanceServiceClient(HttpClient httpClient) : IFinanceServic
             response.Dispose();
 
             throw new FinanceServiceException(
-                statusCode is >= 400 and < 500
-                    ? FinanceServiceFailure.Rejected
-                    : FinanceServiceFailure.InvalidResponse,
+                statusCode switch
+                {
+                    >= 400 and < 500 => FinanceServiceFailure.Rejected,
+                    503 when request.RequestUri?.OriginalString.StartsWith(
+                        FinanceBasePath + "/imports", StringComparison.Ordinal) == true => FinanceServiceFailure.Unavailable,
+                    _ => FinanceServiceFailure.InvalidResponse
+                },
                 $"Finance Service returned HTTP {statusCode}.",
                 upstreamStatusCode: statusCode,
                 upstreamProblem: problem);

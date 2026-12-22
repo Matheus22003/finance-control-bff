@@ -2,6 +2,11 @@ namespace FinanceControl.Bff.Clients.Finance;
 
 public interface IFinanceServiceClient
 {
+    Task<ImportDraft> UploadPdfImportAsync(Stream pdf, string kind, DateOnly? periodEnd, CancellationToken ct);
+    Task<ImportDraft> GetPdfImportAsync(Guid id, CancellationToken ct);
+    Task<ImportDraft> EditPdfImportAsync(Guid id, Guid itemId, ImportEditRequest request, CancellationToken ct);
+    Task<ImportReceipt> ConfirmPdfImportAsync(Guid id, ImportConfirmRequest request, CancellationToken ct);
+
     Task DeleteAccountDataAsync(CancellationToken cancellationToken);
 
     Task<FinanceSummaryResponse> GetMonthlySummaryAsync(

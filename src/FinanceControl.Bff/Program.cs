@@ -41,6 +41,7 @@ builder.Services.AddProblemDetails(options =>
             CorrelationIdMiddleware.GetCorrelationId(context.HttpContext);
     };
 });
+builder.Services.AddExceptionHandler<BadHttpRequestExceptionHandler>();
 builder.Services.AddExceptionHandler<FinanceServiceExceptionHandler>();
 builder.Services.AddExceptionHandler<DebtServiceExceptionHandler>();
 builder.Services.AddExceptionHandler<AiProviderExceptionHandler>();
@@ -394,6 +395,8 @@ builder.Services.AddRateLimiter(options =>
             QueueLimit = 0,
             AutoReplenishment = true
         }));
+    options.AddFinanceImportRateLimit();
+
     options.AddPolicy("ai-analysis", context => RateLimitPartition.GetFixedWindowLimiter(
         context.User.FindFirst("sub")?.Value ??
         context.Connection.RemoteIpAddress?.ToString() ??

@@ -12,6 +12,8 @@ public static class FinanceEndpoints
             .WithTags("Finance")
             .RequireAuthorization();
 
+        finance.MapFinanceImports();
+
         finance.MapGet("/summary", async (
                 string? month,
                 IFinanceServiceClient client,
