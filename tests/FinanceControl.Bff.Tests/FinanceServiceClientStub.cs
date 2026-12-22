@@ -4,6 +4,18 @@ namespace FinanceControl.Bff.Tests;
 
 internal abstract class FinanceServiceClientStub : IFinanceServiceClient
 {
+    public virtual Task<ImportDraft> UploadPdfImportAsync(Stream pdf, string kind, DateOnly? periodEnd, CancellationToken ct) =>
+        throw new NotSupportedException();
+
+    public virtual Task<ImportDraft> GetPdfImportAsync(Guid id, CancellationToken ct) =>
+        throw new NotSupportedException();
+
+    public virtual Task<ImportDraft> EditPdfImportAsync(Guid id, Guid itemId, ImportEditRequest request, CancellationToken ct) =>
+        throw new NotSupportedException();
+
+    public virtual Task<ImportReceipt> ConfirmPdfImportAsync(Guid id, ImportConfirmRequest request, CancellationToken ct) =>
+        throw new NotSupportedException();
+
     public virtual Task DeleteAccountDataAsync(CancellationToken cancellationToken) =>
         Task.CompletedTask;
 

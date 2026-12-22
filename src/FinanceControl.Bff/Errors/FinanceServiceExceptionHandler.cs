@@ -32,7 +32,10 @@ internal sealed class FinanceServiceExceptionHandler(
                 StatusCodes.Status400BadRequest or
                 StatusCodes.Status404NotFound or
                 StatusCodes.Status409Conflict or
-                StatusCodes.Status422UnprocessableEntity => (
+                StatusCodes.Status413PayloadTooLarge or
+                StatusCodes.Status415UnsupportedMediaType or
+                StatusCodes.Status422UnprocessableEntity or
+                StatusCodes.Status429TooManyRequests => (
                 financeException.UpstreamStatusCode.Value,
                 financeException.UpstreamProblem?.Title ?? "Finance request rejected",
                 financeException.UpstreamProblem?.Detail ??

@@ -394,6 +394,8 @@ builder.Services.AddRateLimiter(options =>
             QueueLimit = 0,
             AutoReplenishment = true
         }));
+    options.AddFinanceImportRateLimit();
+
     options.AddPolicy("ai-analysis", context => RateLimitPartition.GetFixedWindowLimiter(
         context.User.FindFirst("sub")?.Value ??
         context.Connection.RemoteIpAddress?.ToString() ??
