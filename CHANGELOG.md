@@ -4,6 +4,7 @@
 
 ### Added
 
+- sincronização offline no BFF: rotas de despesa e receita repassam `Idempotency-Key` (POST) e `X-Expected-Updated-At` (PUT/DELETE) ao Finance Service e devolvem `Idempotent-Replayed: true` quando a criação é um reenvio; o 409 do Finance Service (`IDEMPOTENCY_KEY_REUSED`, `IDEMPOTENCY_IN_PROGRESS`, `STALE_VERSION`) chega ao cliente com status, `code` e `current`; reenvio idempotente de despesa não republica o aviso de orçamento.
 - envio transacional pelo Brevo usando a API HTTPS;
 - persistência das chaves ASP.NET Core Data Protection no PostgreSQL do BFF;
 - workflow de publicação multiarch `linux/amd64` e `linux/arm64` no GHCR.

@@ -50,16 +50,18 @@ public interface IFinanceServiceClient
         Guid id,
         CancellationToken cancellationToken);
 
-    Task<IncomeResponse> CreateIncomeAsync(
+    public Task<LedgerCreateResult<IncomeResponse>> CreateIncomeAsync(
         IncomeRequest request,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        string? idempotencyKey = null);
 
     Task<IncomeResponse> UpdateIncomeAsync(
         Guid id,
         IncomeRequest request,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        string? expectedUpdatedAt = null);
 
-    Task DeleteIncomeAsync(Guid id, CancellationToken cancellationToken);
+    Task DeleteIncomeAsync(Guid id, CancellationToken cancellationToken, string? expectedUpdatedAt = null);
 
     Task<IReadOnlyList<ExpenseResponse>> GetExpensesAsync(CancellationToken cancellationToken);
 
@@ -71,16 +73,18 @@ public interface IFinanceServiceClient
 
     Task<ExpenseResponse> GetExpenseAsync(Guid id, CancellationToken cancellationToken);
 
-    Task<ExpenseResponse> CreateExpenseAsync(
+    Task<LedgerCreateResult<ExpenseResponse>> CreateExpenseAsync(
         ExpenseRequest request,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        string? idempotencyKey = null);
 
     Task<ExpenseResponse> UpdateExpenseAsync(
         Guid id,
         ExpenseRequest request,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        string? expectedUpdatedAt = null);
 
-    Task DeleteExpenseAsync(Guid id, CancellationToken cancellationToken);
+    Task DeleteExpenseAsync(Guid id, CancellationToken cancellationToken, string? expectedUpdatedAt = null);
 
     Task<TransactionConversionResponse> ConvertTransactionAsync(
         Guid id,

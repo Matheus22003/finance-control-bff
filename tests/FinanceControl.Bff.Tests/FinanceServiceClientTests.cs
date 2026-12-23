@@ -110,10 +110,13 @@ public sealed class FinanceServiceClientTests
         });
         var client = CreateClient(handler);
 
-        var expense = await client.CreateExpenseAsync(
+        var created = await client.CreateExpenseAsync(
             new ExpenseRequest("Mercado", 175.90m, new DateOnly(2026, 7, 31), "FOOD"),
             CancellationToken.None);
+        var expense = created.Value;
 
+        Assert.False(created.Replayed);
+        Assert.False(handler.LastRequestHeaders!.ContainsKey("Idempotency-Key"));
         Assert.Equal(id, expense.Id);
         Assert.Equal("FOOD", expense.Category);
         Assert.Equal(HttpMethod.Post, handler.LastMethod);
@@ -123,6 +126,192 @@ public sealed class FinanceServiceClientTests
         Assert.Equal("Mercado", requestBody.RootElement.GetProperty("description").GetString());
         Assert.Equal("FOOD", requestBody.RootElement.GetProperty("category").GetString());
         Assert.Equal("2026-07-31", requestBody.RootElement.GetProperty("transactionDate").GetString());
+    }
+
+    [Fact]
+    public async Task CreateExpenseAsync_ForwardsIdempotencyKeyAndReadsReplayHeader()
+    {
+        var id = Guid.Parse("e54edb88-3dc2-4534-b95b-f9c845683252");
+        var json = $$"""
+                     {
+                       "id": "{{id}}",
+                       "description": "Mercado",
+                       "amount": 175.90,
+                       "transactionDate": "2026-07-31",
+                       "category": "FOOD",
+                       "createdAt": "2026-07-31T12:00:00Z",
+                       "updatedAt": "2026-07-31T12:00:00.123456Z"
+                     }
+                     """;
+        var handler = new StubHttpMessageHandler(_ =>
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.Created)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            };
+            response.Headers.Add("Idempotent-Replayed", "true");
+            return response;
+        });
+        var client = CreateClient(handler);
+        var key = Guid.NewGuid().ToString();
+
+        var created = await client.CreateExpenseAsync(
+            new ExpenseRequest("Mercado", 175.90m, new DateOnly(2026, 7, 31), "FOOD"),
+            CancellationToken.None,
+            key);
+
+        Assert.True(created.Replayed);
+        Assert.Equal(id, created.Value.Id);
+        Assert.Equal(HttpMethod.Post, handler.LastMethod);
+        Assert.Equal("/api/v1/finance/expenses", handler.LastRequestUri?.AbsolutePath);
+        Assert.Equal([key], handler.LastRequestHeaders!["Idempotency-Key"]);
+        Assert.False(handler.LastRequestHeaders.ContainsKey("X-Expected-Updated-At"));
+    }
+
+    [Fact]
+    public async Task CreateIncomeAsync_ForwardsIdempotencyKeyAndTreatsMissingReplayHeaderAsFirstWrite()
+    {
+        var id = Guid.Parse("b04e4d90-6b5a-4b0e-9a55-3f5f6f1f2a10");
+        var json = $$"""
+                     {
+                       "id": "{{id}}",
+                       "description": "Salario",
+                       "amount": 8000.00,
+                       "transactionDate": "2026-07-05",
+                       "createdAt": "2026-07-05T12:00:00Z",
+                       "updatedAt": "2026-07-05T12:00:00Z"
+                     }
+                     """;
+        var handler = new StubHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.Created)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        });
+        var client = CreateClient(handler);
+        var key = Guid.NewGuid().ToString();
+
+        var created = await client.CreateIncomeAsync(
+            new IncomeRequest("Salario", 8000.00m, new DateOnly(2026, 7, 5)),
+            CancellationToken.None,
+            key);
+
+        Assert.False(created.Replayed);
+        Assert.Equal(id, created.Value.Id);
+        Assert.Equal("/api/v1/finance/incomes", handler.LastRequestUri?.AbsolutePath);
+        Assert.Equal([key], handler.LastRequestHeaders!["Idempotency-Key"]);
+    }
+
+    [Fact]
+    public async Task UpdateAndDeleteExpenseAndIncome_ForwardExpectedUpdatedAtOnlyWhenProvided()
+    {
+        const string expenseJson = """
+                                   {
+                                     "id": "e54edb88-3dc2-4534-b95b-f9c845683252",
+                                     "description": "Mercado",
+                                     "amount": 175.90,
+                                     "transactionDate": "2026-07-31",
+                                     "category": "FOOD",
+                                     "createdAt": "2026-07-31T12:00:00Z",
+                                     "updatedAt": "2026-07-31T12:00:00.123456Z"
+                                   }
+                                   """;
+        const string incomeJson = """
+                                  {
+                                    "id": "b04e4d90-6b5a-4b0e-9a55-3f5f6f1f2a10",
+                                    "description": "Salario",
+                                    "amount": 8000.00,
+                                    "transactionDate": "2026-07-05",
+                                    "createdAt": "2026-07-05T12:00:00Z",
+                                    "updatedAt": "2026-07-05T12:00:00.123456Z"
+                                  }
+                                  """;
+        var expected = "2026-07-31T12:00:00.123456Z";
+        var handler = new StubHttpMessageHandler(request =>
+        {
+            if (request.Method == HttpMethod.Delete)
+            {
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    request.RequestUri!.AbsolutePath.Contains("/incomes") ? incomeJson : expenseJson,
+                    Encoding.UTF8,
+                    "application/json")
+            };
+        });
+        var client = CreateClient(handler);
+        var expenseId = Guid.Parse("e54edb88-3dc2-4534-b95b-f9c845683252");
+        var incomeId = Guid.Parse("b04e4d90-6b5a-4b0e-9a55-3f5f6f1f2a10");
+
+        await client.UpdateExpenseAsync(expenseId, new ExpenseRequest("Mercado", 180m, new DateOnly(2026, 7, 31), "FOOD"), CancellationToken.None, expected);
+        Assert.Equal("/api/v1/finance/expenses/" + expenseId, handler.LastRequestUri?.AbsolutePath);
+        Assert.Equal([expected], handler.LastRequestHeaders!["X-Expected-Updated-At"]);
+        Assert.False(handler.LastRequestHeaders.ContainsKey("Idempotency-Key"));
+
+        await client.DeleteExpenseAsync(expenseId, CancellationToken.None, expected);
+        Assert.Equal(HttpMethod.Delete, handler.LastMethod);
+        Assert.Equal([expected], handler.LastRequestHeaders!["X-Expected-Updated-At"]);
+
+        await client.UpdateIncomeAsync(incomeId, new IncomeRequest("Salario", 8100m, new DateOnly(2026, 7, 5)), CancellationToken.None, expected);
+        Assert.Equal("/api/v1/finance/incomes/" + incomeId, handler.LastRequestUri?.AbsolutePath);
+        Assert.Equal([expected], handler.LastRequestHeaders!["X-Expected-Updated-At"]);
+
+        await client.DeleteIncomeAsync(incomeId, CancellationToken.None, expected);
+        Assert.Equal(HttpMethod.Delete, handler.LastMethod);
+        Assert.Equal([expected], handler.LastRequestHeaders!["X-Expected-Updated-At"]);
+
+        // Without the version, no header is sent and the Finance Service keeps its unconditional behavior.
+        await client.UpdateExpenseAsync(expenseId, new ExpenseRequest("Mercado", 180m, new DateOnly(2026, 7, 31), "FOOD"), CancellationToken.None);
+        await client.DeleteExpenseAsync(expenseId, CancellationToken.None);
+        await client.UpdateIncomeAsync(incomeId, new IncomeRequest("Salario", 8100m, new DateOnly(2026, 7, 5)), CancellationToken.None);
+        await client.DeleteIncomeAsync(incomeId, CancellationToken.None);
+        Assert.False(handler.LastRequestHeaders!.ContainsKey("X-Expected-Updated-At"));
+        Assert.False(handler.LastRequestHeaders.ContainsKey("Idempotency-Key"));
+    }
+
+    [Fact]
+    public async Task UpdateExpenseAsync_KeepsUpstreamStaleVersionProblemFields()
+    {
+        const string problem = """
+                               {
+                                 "type": "about:blank",
+                                 "title": "Stale version",
+                                 "status": 409,
+                                 "detail": "The Expense changed since it was read. The current state is in the current property.",
+                                 "instance": "/api/v1/finance/expenses/e54edb88-3dc2-4534-b95b-f9c845683252",
+                                 "code": "STALE_VERSION",
+                                 "current": {
+                                   "id": "e54edb88-3dc2-4534-b95b-f9c845683252",
+                                   "description": "Mercado maior",
+                                   "amount": 200.00,
+                                   "transactionDate": "2026-07-31",
+                                   "category": "FOOD",
+                                   "createdAt": "2026-07-31T12:00:00Z",
+                                   "updatedAt": "2026-07-31T12:05:00.654321Z"
+                                 },
+                                 "correlationId": "61ec8ba6-c359-48c1-b2d7-f57ec7309369"
+                               }
+                               """;
+        var handler = new StubHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.Conflict)
+        {
+            Content = new StringContent(problem, Encoding.UTF8, "application/problem+json")
+        });
+        var client = CreateClient(handler);
+
+        var exception = await Assert.ThrowsAsync<FinanceServiceException>(() =>
+            client.UpdateExpenseAsync(
+                Guid.Parse("e54edb88-3dc2-4534-b95b-f9c845683252"),
+                new ExpenseRequest("Outra", 1m, new DateOnly(2026, 1, 1), "OTHER"),
+                CancellationToken.None,
+                "2026-07-31T12:00:00.123456Z"));
+
+        Assert.Equal(FinanceServiceFailure.Rejected, exception.Failure);
+        Assert.Equal(409, exception.UpstreamStatusCode);
+        Assert.Equal("Stale version", exception.UpstreamProblem?.Title);
+        Assert.Equal("STALE_VERSION", exception.UpstreamProblem!.Extensions["code"].GetString());
+        Assert.Equal("Mercado maior", exception.UpstreamProblem.Extensions["current"].GetProperty("description").GetString());
+        Assert.Equal("2026-07-31T12:05:00.654321Z", exception.UpstreamProblem.Extensions["current"].GetProperty("updatedAt").GetString());
     }
 
     [Fact]
@@ -531,12 +720,18 @@ public sealed class FinanceServiceClientTests
 
         public string? LastRequestBody { get; private set; }
 
+        public IReadOnlyDictionary<string, string[]>? LastRequestHeaders { get; private set; }
+
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
             LastRequestUri = request.RequestUri;
             LastMethod = request.Method;
+            LastRequestHeaders = request.Headers.ToDictionary(
+                header => header.Key,
+                header => header.Value.ToArray(),
+                StringComparer.OrdinalIgnoreCase);
             LastRequestBody = request.Content is null
                 ? null
                 : await request.Content.ReadAsStringAsync(cancellationToken);
