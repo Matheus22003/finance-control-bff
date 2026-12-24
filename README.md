@@ -305,6 +305,23 @@ non-canonical IP addresses fail closed at startup in
 [ReverseProxyConfiguration.cs](src/FinanceControl.Bff/Auth/ReverseProxyConfiguration.cs).
 See [docs/reverse-proxy.md](docs/reverse-proxy.md) for the full contract.
 
+### Rate limit partition key
+
+Rate-limited policies (`auth-sensitive`, `auth-refresh`, `ai-analysis`,
+`ai-question`, `finance-pdf-import`) partition by the client IP that
+`UseForwardedHeaders` leaves in `Connection.RemoteIpAddress`:
+the right-most `X-Forwarded-For` entry when the socket peer is a configured
+known proxy, otherwise the socket peer itself. A header sent by any other peer
+is ignored, and two clients behind the proxy never share a bucket.
+[ClientIp.cs](src/FinanceControl.Bff/Auth/ClientIp.cs) folds IPv4-mapped IPv6
+(`::ffff:a.b.c.d`) to IPv4 so the same client does not get a second bucket.
+
+The edge proxy must therefore pass the client address on: the current Caddy on
+ZimaOS does not trust the zrok hop and rewrites `X-Forwarded-For` with its own
+peer address, which is why every client would share one bucket until the Caddy
+configuration is updated. See section 4 of
+[docs/reverse-proxy.md](docs/reverse-proxy.md).
+
 ## Tests
 
 The [test factory](tests/FinanceControl.Bff.Tests/BffApplicationFactory.cs)

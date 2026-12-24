@@ -40,3 +40,26 @@ Provar em isolamento que outro peer não consegue impor HTTPS por cabeçalho.
 Preservar respostas privadas antes dos asserts; após resultado incerto de refresh,
 inspecionar sessões antes de repetir, pois o token anterior é consumido. Não
 repetir cadastro, envio ou confirmação já concluídos.
+
+## 4. IP real do cliente e rate limit (24/12/2026)
+
+Cadeia de produção: zrok2 (agente na rede `edge-network`) → Caddy `:8080` →
+`bff:8080` na rede privada do BFF. O frontend público do zrok envia
+`X-Forwarded-For: <IP do cliente>, <IP de infraestrutura>`.
+
+O BFF lê um único salto a partir do proxy confiável (`ForwardLimit = 1`).
+Com `ReverseProxy__KnownProxies__0` apontando para o IP do Caddy, o BFF usa o
+IP mais à direita do `X-Forwarded-For` que o Caddy entregar; se o par não for
+um proxy conhecido, o cabeçalho é ignorado e vale o IP da conexão. O
+particionador do rate limit usa exatamente esse endereço
+([ClientIp.cs](../src/FinanceControl.Bff/Auth/ClientIp.cs)), com IPv4 mapeado
+em IPv6 normalizado para IPv4.
+
+**O lado do BFF está pronto; o Caddy de produção ainda não repassa o IP.** Sem
+`trusted_proxies`, o Caddy 2.10.2 descarta o `X-Forwarded-For` recebido do zrok
+e envia o IP do salto, então todos os clientes caem no mesmo balde. A correção
+é no edge: extrair o IP do cliente do `X-Forwarded-For` que o zrok atesta e
+repassá-lo como valor único (`header_up X-Forwarded-For`), mantendo
+`X-Forwarded-Proto https`. Não use `trusted_proxies` sozinho: nesse modo o
+Caddy anexa e um valor forjado pelo cliente fica à esquerda. Prova do caminho,
+contrato e riscos: relatório da Infra em `artifacts/ip-real-20261224`.
