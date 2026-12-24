@@ -88,18 +88,20 @@ internal abstract class FinanceServiceClientStub : IFinanceServiceClient
         CancellationToken cancellationToken) =>
         throw new NotSupportedException();
 
-    public virtual Task<IncomeResponse> CreateIncomeAsync(
+    public virtual Task<LedgerCreateResult<IncomeResponse>> CreateIncomeAsync(
         IncomeRequest request,
-        CancellationToken cancellationToken) =>
+        CancellationToken cancellationToken,
+        string? idempotencyKey = null) =>
         throw new NotSupportedException();
 
     public virtual Task<IncomeResponse> UpdateIncomeAsync(
         Guid id,
         IncomeRequest request,
-        CancellationToken cancellationToken) =>
+        CancellationToken cancellationToken,
+        string? expectedUpdatedAt = null) =>
         throw new NotSupportedException();
 
-    public virtual Task DeleteIncomeAsync(Guid id, CancellationToken cancellationToken) =>
+    public virtual Task DeleteIncomeAsync(Guid id, CancellationToken cancellationToken, string? expectedUpdatedAt = null) =>
         throw new NotSupportedException();
 
     public virtual Task<IReadOnlyList<ExpenseResponse>> GetExpensesAsync(
@@ -118,18 +120,20 @@ internal abstract class FinanceServiceClientStub : IFinanceServiceClient
         CancellationToken cancellationToken) =>
         throw new NotSupportedException();
 
-    public virtual Task<ExpenseResponse> CreateExpenseAsync(
+    public virtual Task<LedgerCreateResult<ExpenseResponse>> CreateExpenseAsync(
         ExpenseRequest request,
-        CancellationToken cancellationToken) =>
+        CancellationToken cancellationToken,
+        string? idempotencyKey = null) =>
         throw new NotSupportedException();
 
     public virtual Task<ExpenseResponse> UpdateExpenseAsync(
         Guid id,
         ExpenseRequest request,
-        CancellationToken cancellationToken) =>
+        CancellationToken cancellationToken,
+        string? expectedUpdatedAt = null) =>
         throw new NotSupportedException();
 
-    public virtual Task DeleteExpenseAsync(Guid id, CancellationToken cancellationToken) =>
+    public virtual Task DeleteExpenseAsync(Guid id, CancellationToken cancellationToken, string? expectedUpdatedAt = null) =>
         throw new NotSupportedException();
 
     public virtual Task<TransactionConversionResponse> ConvertTransactionAsync(

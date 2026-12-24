@@ -137,30 +137,34 @@ public sealed class FinanceServiceClient(HttpClient httpClient) : IFinanceServic
             null,
             cancellationToken);
 
-    public Task<IncomeResponse> CreateIncomeAsync(
+    public Task<LedgerCreateResult<IncomeResponse>> CreateIncomeAsync(
         IncomeRequest request,
-        CancellationToken cancellationToken) =>
-        SendForJsonAsync<IncomeResponse>(
-            HttpMethod.Post,
+        CancellationToken cancellationToken,
+        string? idempotencyKey = null) =>
+        SendForLedgerCreateAsync<IncomeResponse>(
             $"{FinanceBasePath}/incomes",
             request,
-            cancellationToken);
+            cancellationToken,
+            OptionalHeader(LedgerHeaders.IdempotencyKey, idempotencyKey));
 
     public Task<IncomeResponse> UpdateIncomeAsync(
         Guid id,
         IncomeRequest request,
-        CancellationToken cancellationToken) =>
+        CancellationToken cancellationToken,
+        string? expectedUpdatedAt = null) =>
         SendForJsonAsync<IncomeResponse>(
             HttpMethod.Put,
             $"{FinanceBasePath}/incomes/{id}",
             request,
-            cancellationToken);
+            cancellationToken,
+            OptionalHeader(LedgerHeaders.ExpectedUpdatedAt, expectedUpdatedAt));
 
-    public Task DeleteIncomeAsync(Guid id, CancellationToken cancellationToken) =>
+    public Task DeleteIncomeAsync(Guid id, CancellationToken cancellationToken, string? expectedUpdatedAt = null) =>
         SendWithoutResponseBodyAsync(
             HttpMethod.Delete,
             $"{FinanceBasePath}/incomes/{id}",
-            cancellationToken);
+            cancellationToken,
+            OptionalHeader(LedgerHeaders.ExpectedUpdatedAt, expectedUpdatedAt));
 
     public Task<IReadOnlyList<ExpenseResponse>> GetExpensesAsync(CancellationToken cancellationToken) =>
         GetExpensesAsync(null, null, null, cancellationToken);
@@ -187,30 +191,34 @@ public sealed class FinanceServiceClient(HttpClient httpClient) : IFinanceServic
             null,
             cancellationToken);
 
-    public Task<ExpenseResponse> CreateExpenseAsync(
+    public Task<LedgerCreateResult<ExpenseResponse>> CreateExpenseAsync(
         ExpenseRequest request,
-        CancellationToken cancellationToken) =>
-        SendForJsonAsync<ExpenseResponse>(
-            HttpMethod.Post,
+        CancellationToken cancellationToken,
+        string? idempotencyKey = null) =>
+        SendForLedgerCreateAsync<ExpenseResponse>(
             $"{FinanceBasePath}/expenses",
             request,
-            cancellationToken);
+            cancellationToken,
+            OptionalHeader(LedgerHeaders.IdempotencyKey, idempotencyKey));
 
     public Task<ExpenseResponse> UpdateExpenseAsync(
         Guid id,
         ExpenseRequest request,
-        CancellationToken cancellationToken) =>
+        CancellationToken cancellationToken,
+        string? expectedUpdatedAt = null) =>
         SendForJsonAsync<ExpenseResponse>(
             HttpMethod.Put,
             $"{FinanceBasePath}/expenses/{id}",
             request,
-            cancellationToken);
+            cancellationToken,
+            OptionalHeader(LedgerHeaders.ExpectedUpdatedAt, expectedUpdatedAt));
 
-    public Task DeleteExpenseAsync(Guid id, CancellationToken cancellationToken) =>
+    public Task DeleteExpenseAsync(Guid id, CancellationToken cancellationToken, string? expectedUpdatedAt = null) =>
         SendWithoutResponseBodyAsync(
             HttpMethod.Delete,
             $"{FinanceBasePath}/expenses/{id}",
-            cancellationToken);
+            cancellationToken,
+            OptionalHeader(LedgerHeaders.ExpectedUpdatedAt, expectedUpdatedAt));
 
     public Task<TransactionConversionResponse> ConvertTransactionAsync(
         Guid id,
@@ -382,11 +390,15 @@ public sealed class FinanceServiceClient(HttpClient httpClient) : IFinanceServic
         return query.Length == 0 ? path : $"{path}?{query}";
     }
 
+    private static (string Name, string? Value)[] OptionalHeader(string name, string? value) =>
+        string.IsNullOrWhiteSpace(value) ? [] : [(name, value.Trim())];
+
     private async Task<TResponse> SendForJsonAsync<TResponse>(
         HttpMethod method,
         string path,
         object? requestBody,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        params (string Name, string? Value)[] headers)
     {
         using var request = new HttpRequestMessage(method, path);
         if (requestBody is not null)
@@ -394,11 +406,39 @@ public sealed class FinanceServiceClient(HttpClient httpClient) : IFinanceServic
             request.Content = JsonContent.Create(requestBody);
         }
 
+        AddHeaders(request, headers);
         return await ReadForJsonAsync<TResponse>(request, cancellationToken);
     }
 
+    // Creation against the Finance Service: the answer tells whether it was a first write or a replay.
+    private async Task<LedgerCreateResult<TResponse>> SendForLedgerCreateAsync<TResponse>(
+        string path,
+        object requestBody,
+        CancellationToken cancellationToken,
+        params (string Name, string? Value)[] headers)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, path)
+        {
+            Content = JsonContent.Create(requestBody)
+        };
+        AddHeaders(request, headers);
+        using var response = await SendAsync(request, cancellationToken);
+        var replayed = response.Headers.TryGetValues(LedgerHeaders.IdempotentReplayed, out var values)
+            && values.Any(value => string.Equals(value.Trim(), "true", StringComparison.OrdinalIgnoreCase));
+        var value = await UpstreamResponseReader.ReadRequiredJsonAsync<TResponse>(
+            response,
+            "Finance Service",
+            (message, exception) => new FinanceServiceException(
+                FinanceServiceFailure.InvalidResponse,
+                message,
+                exception),
+            cancellationToken);
+        return new LedgerCreateResult<TResponse>(value, replayed);
+    }
+
     private async Task<TResponse> ReadForJsonAsync<TResponse>(
-        HttpRequestMessage request, CancellationToken cancellationToken)
+        HttpRequestMessage request,
+        CancellationToken cancellationToken)
     {
         using var response = await SendAsync(request, cancellationToken);
         return await UpstreamResponseReader.ReadRequiredJsonAsync<TResponse>(
@@ -414,10 +454,24 @@ public sealed class FinanceServiceClient(HttpClient httpClient) : IFinanceServic
     private async Task SendWithoutResponseBodyAsync(
         HttpMethod method,
         string path,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        params (string Name, string? Value)[] headers)
     {
         using var request = new HttpRequestMessage(method, path);
+        AddHeaders(request, headers);
         using var response = await SendAsync(request, cancellationToken);
+    }
+
+    // Client-supplied sync headers are forwarded as received; the Finance Service validates them.
+    private static void AddHeaders(HttpRequestMessage request, (string Name, string? Value)[] headers)
+    {
+        foreach (var (name, value) in headers)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                request.Headers.TryAddWithoutValidation(name, value.Trim());
+            }
+        }
     }
 
     private async Task<HttpResponseMessage> SendAsync(
