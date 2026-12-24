@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Net.Http.Headers;
 using System.Security.Claims;
 using System.Threading.RateLimiting;
+using FinanceControl.Bff.Auth;
 using FinanceControl.Bff.Clients.Finance;
 using Microsoft.AspNetCore.RateLimiting;
 
@@ -14,7 +15,7 @@ internal static class FinanceImportEndpoints
     internal static void AddFinanceImportRateLimit(this RateLimiterOptions options)
     {
         options.AddPolicy("finance-pdf-import", context => RateLimitPartition.GetFixedWindowLimiter(
-            context.User.FindFirstValue("sub") ?? context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+            context.User.FindFirstValue("sub") ?? ClientIp.PartitionKey(context.Connection.RemoteIpAddress),
             _ => new FixedWindowRateLimiterOptions
             {
                 PermitLimit = 5,
