@@ -404,6 +404,44 @@ public sealed class RefreshReuseGraceTests
         await AssertInvalidSessionAsync(expired);
     }
 
+    // QA Release observation O1: the grace eligibility must also reject an expired predecessor.
+    [Fact]
+    public async Task ExpiredPredecessor_InsideWindow_Returns401WithoutGraceAndRevokesFamily()
+    {
+        using var host = CreateHost();
+        var (login, c0) = await LoginAsync(host.Client);
+        var id0 = SessionId(login.AccessToken);
+
+        // Rotate in the last second of the predecessor's 30-day life: the successor is still valid
+        // and recent when the old cookie is presented, but the predecessor itself is already expired.
+        host.Clock.Advance(TimeSpan.FromDays(30) - TimeSpan.FromSeconds(1));
+        using var first = await RefreshAsync(host.Client, c0);
+        first.EnsureSuccessStatusCode();
+        var c1 = CookiePair(SingleRefreshCookie(first));
+        var id1 = SessionId((await ReadLoginAsync(first)).AccessToken);
+
+        // now = Start + 30 d + 1 s: predecessor expired 1 s ago; successor created 2 s ago (inside the 10 s window).
+        host.Clock.Advance(TimeSpan.FromSeconds(2));
+        using var replay = await RefreshAsync(host.Client, c0);
+        await AssertInvalidSessionAsync(replay);
+        AssertDeletedRefreshCookie(replay);
+
+        var sessions = await SessionsAsync(host);
+        Assert.Equal(2, sessions.Count);
+        Assert.All(sessions, session => Assert.NotNull(session.RevokedAt));
+        var predecessor = sessions.Single(session => session.Id == id0);
+        var successor = sessions.Single(session => session.Id == id1);
+        Assert.Equal(Start.AddDays(30), predecessor.ExpiresAt);
+        Assert.Equal(Start.AddDays(30).AddSeconds(-1), predecessor.RevokedAt);
+        Assert.Equal(id1, predecessor.ReplacedBySessionId);
+        Assert.True(successor.ExpiresAt > Start.AddDays(30).AddSeconds(1));
+        Assert.Equal(Start.AddDays(30).AddSeconds(1), successor.RevokedAt);
+        Assert.Null(successor.ReplacedBySessionId);
+
+        using var family = await RefreshAsync(host.Client, c1);
+        await AssertInvalidSessionAsync(family);
+    }
+
     [Fact]
     public async Task UnconfirmedEmail_InsideWindow_Returns401WithoutGraceRotation()
     {

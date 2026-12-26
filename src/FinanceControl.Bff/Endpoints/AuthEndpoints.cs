@@ -398,7 +398,8 @@ public static class AuthEndpoints
         AuthSessionOptions options, DateTimeOffset now)
     {
         var grace = TimeSpan.FromSeconds(options.RefreshReuseGraceSeconds);
-        if (grace <= TimeSpan.Zero || previous.DeviceInstallationId is not null ||
+        // An expired predecessor never gets grace; it falls back to today's revoke-family path.
+        if (grace <= TimeSpan.Zero || previous.ExpiresAt <= now || previous.DeviceInstallationId is not null ||
             previous.ReplacedBySessionId is not Guid successorId) return null;
 
         // Cookie (web) sessions only: mobile refresh keeps its own family policy.
