@@ -80,6 +80,7 @@ public static class UserEndpoints
             .ProducesProblem(StatusCodes.Status409Conflict);
 
         users.MapGet("/search", SearchUser)
+            .RequireRateLimiting("user-search")
             .Produces<UserDirectoryResponse>()
             .ProducesValidationProblem()
             .ProducesProblem(StatusCodes.Status404NotFound);
