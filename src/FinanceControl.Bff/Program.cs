@@ -374,6 +374,15 @@ builder.Services.AddRateLimiter(options =>
             "RateLimiting:AuthRefreshPermitLimit must be greater than zero.");
     }
 
+    // Directory lookup by email: 60/min slows enumeration without blocking a user typing addresses in the share flow.
+    var userSearchPermitLimit = builder.Environment.IsEnvironment("Testing") ? 1_000
+        : builder.Configuration.GetValue("RateLimiting:UserSearchPermitLimit", 60);
+    if (userSearchPermitLimit < 1)
+    {
+        throw new InvalidOperationException(
+            "RateLimiting:UserSearchPermitLimit must be greater than zero.");
+    }
+
     var aiAnalysisPermitLimit = builder.Environment.IsEnvironment("Testing") ? 1_000 : 5;
     var aiQuestionPermitLimit = builder.Environment.IsEnvironment("Testing") ? 1_000 : 15;
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -391,6 +400,15 @@ builder.Services.AddRateLimiter(options =>
         _ => new FixedWindowRateLimiterOptions
         {
             PermitLimit = refreshPermitLimit,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0,
+            AutoReplenishment = true
+        }));
+    options.AddPolicy("user-search", context => RateLimitPartition.GetFixedWindowLimiter(
+        ClientIp.PartitionKey(context.Connection.RemoteIpAddress),
+        _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = userSearchPermitLimit,
             Window = TimeSpan.FromMinutes(1),
             QueueLimit = 0,
             AutoReplenishment = true
