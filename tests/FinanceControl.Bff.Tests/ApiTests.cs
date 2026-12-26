@@ -1461,7 +1461,13 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
     [Fact]
     public async Task Refresh_RotatesTokenAndRejectsReusedTokenFamily()
     {
-        using var client = _factory.CreateClient(new Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactoryClientOptions
+        var clock = new AdjustableTimeProvider(DateTimeOffset.UtcNow);
+        using var factory = _factory.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<TimeProvider>();
+            services.AddSingleton<TimeProvider>(clock);
+        }));
+        using var client = factory.CreateClient(new Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactoryClientOptions
         {
             HandleCookies = false
         });
@@ -1482,6 +1488,9 @@ public sealed class ApiTests(BffApplicationFactory factory) : IClassFixture<BffA
         refreshResponse.EnsureSuccessStatusCode();
         var rotatedCookie = refreshResponse.Headers.GetValues("Set-Cookie").Single().Split(';')[0];
         Assert.NotEqual(originalCookie, rotatedCookie);
+
+        // UX-020: only the immediate predecessor inside the short reuse grace window is tolerated.
+        clock.Advance(TimeSpan.FromSeconds(11));
 
         using var replayRequest = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/refresh")
         {

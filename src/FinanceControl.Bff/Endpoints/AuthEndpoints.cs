@@ -346,15 +346,24 @@ public static class AuthEndpoints
             return InvalidRefreshToken();
         }
 
+        var fromReuseGrace = false;
         if (previous.RevokedAt is not null)
         {
-            var activeFamilySessions = await dbContext.UserSessions
-                .Where(session => session.FamilyId == previous.FamilyId && session.RevokedAt == null)
-                .ToListAsync();
-            foreach (var activeSession in activeFamilySessions) activeSession.RevokedAt = now;
-            await dbContext.SaveChangesAsync();
-            DeleteRefreshCookie(context, options.Value);
-            return InvalidRefreshToken();
+            // UX-020: within the grace window, rotate the active successor forward for a lost Set-Cookie instead of revoking the family.
+            var successor = await FindReuseGraceSuccessorAsync(previous, dbContext, options.Value, now);
+            if (successor is null)
+            {
+                var activeFamilySessions = await dbContext.UserSessions
+                    .Where(session => session.FamilyId == previous.FamilyId && session.RevokedAt == null)
+                    .ToListAsync();
+                foreach (var activeSession in activeFamilySessions) activeSession.RevokedAt = now;
+                await dbContext.SaveChangesAsync();
+                AuthSessionTelemetry.ReplayRevoked();
+                DeleteRefreshCookie(context, options.Value);
+                return InvalidRefreshToken();
+            }
+            previous = successor;
+            fromReuseGrace = true;
         }
 
         if (previous.ExpiresAt <= now)
@@ -380,8 +389,28 @@ public static class AuthEndpoints
             DeleteRefreshCookie(context, options.Value);
             return InvalidRefreshToken();
         }
+        if (fromReuseGrace) AuthSessionTelemetry.GraceRotated();
         WriteRefreshCookie(context, options.Value, refresh.Value, next.ExpiresAt);
         return Results.Ok(CreateLoginResponse(tokenService, previous.User, next.Id));
+    }
+
+    private static async Task<UserSession?> FindReuseGraceSuccessorAsync(UserSession previous, BffDbContext dbContext,
+        AuthSessionOptions options, DateTimeOffset now)
+    {
+        var grace = TimeSpan.FromSeconds(options.RefreshReuseGraceSeconds);
+        if (grace <= TimeSpan.Zero || previous.DeviceInstallationId is not null ||
+            previous.ReplacedBySessionId is not Guid successorId) return null;
+
+        // Cookie (web) sessions only: mobile refresh keeps its own family policy.
+        var current = await dbContext.UserSessions.Include(session => session.User).SingleOrDefaultAsync(session =>
+            session.Id == successorId && session.FamilyId == previous.FamilyId && session.UserId == previous.UserId &&
+            session.RevokedAt == null && session.ExpiresAt > now && session.DeviceInstallationId == null);
+        if (current is null || now < current.CreatedAt || now - current.CreatedAt > grace) return null;
+
+        // Only the immediate predecessor of the family's most recent active session is tolerated.
+        var hasNewerActiveSession = await dbContext.UserSessions.AnyAsync(session =>
+            session.FamilyId == previous.FamilyId && session.RevokedAt == null && session.CreatedAt > current.CreatedAt);
+        return hasNewerActiveSession ? null : current;
     }
 
     private static async Task<IResult> ConfirmEmail(
