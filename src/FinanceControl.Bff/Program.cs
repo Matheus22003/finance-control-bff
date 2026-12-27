@@ -149,6 +149,13 @@ builder.Services
     .ValidateOnStart();
 
 builder.Services
+    .AddOptions<LoginThrottleOptions>()
+    .Bind(builder.Configuration.GetSection(LoginThrottleOptions.SectionName))
+    .ValidateDataAnnotations()
+    .ValidateOnStart();
+builder.Services.AddSingleton<LoginThrottle>();
+
+builder.Services
     .AddOptions<DemoUserOptions>()
     .Bind(builder.Configuration.GetSection(DemoUserOptions.SectionName))
     .ValidateDataAnnotations()

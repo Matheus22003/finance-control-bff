@@ -200,18 +200,29 @@ public static class AuthEndpoints
         BffDbContext dbContext,
         TokenService tokenService,
         RefreshTokenService refreshTokenService,
+        LoginThrottle throttle,
         IOptions<AuthSessionOptions> options,
-        TimeProvider timeProvider)
+        TimeProvider timeProvider,
+        CancellationToken cancellationToken)
     {
         var errors = ValidateLogin(request);
         if (errors.Count > 0) return Results.ValidationProblem(errors);
 
+        // Credentials first: a correct password is always accepted, however slow the account has become. Only the
+        // failure is delayed, and that delay is the same whether or not the account exists, so neither the status
+        // nor the wait is an oracle for existence.
         var user = await userManager.FindByEmailAsync(request.Email.Trim());
         if (user is null || !await userManager.CheckPasswordAsync(user, request.Password))
         {
+            // Registered before the wait: a try cancelled mid-wait or fired in a burst still counts, and the
+            // failing try pays the delay it generated, so the eleventh wrong try already waits.
+            await throttle.RegisterFailureAsync(request.Email);
+            await DelayIfThrottledAsync(throttle, request.Email, timeProvider, cancellationToken);
             return Results.Problem(statusCode: 401, title: "Invalid credentials",
                 detail: "The supplied email or password is invalid.");
         }
+
+        await throttle.ResetAsync(request.Email);
 
         if (!user.EmailConfirmed)
         {
@@ -230,16 +241,30 @@ public static class AuthEndpoints
         BffDbContext dbContext,
         TokenService tokenService,
         RefreshTokenService refreshTokenService,
+        LoginThrottle throttle,
         IOptions<AuthSessionOptions> options,
-        TimeProvider timeProvider)
+        TimeProvider timeProvider,
+        CancellationToken cancellationToken)
     {
         var errors = ValidateMobileLogin(request);
         if (errors.Count > 0) return Results.ValidationProblem(errors);
 
+        // Credentials first: a correct password is always accepted, however slow the account has become. Only the
+        // failure is delayed, and that delay is the same whether or not the account exists, so neither the status
+        // nor the wait is an oracle for existence.
         var user = await userManager.FindByEmailAsync(request.Email.Trim());
         if (user is null || !await userManager.CheckPasswordAsync(user, request.Password))
+        {
+            // Registered before the wait: a try cancelled mid-wait or fired in a burst still counts, and the
+            // failing try pays the delay it generated, so the eleventh wrong try already waits.
+            await throttle.RegisterFailureAsync(request.Email);
+            await DelayIfThrottledAsync(throttle, request.Email, timeProvider, cancellationToken);
             return Results.Problem(statusCode: 401, title: "Invalid credentials",
                 detail: "The supplied email or password is invalid.");
+        }
+
+        await throttle.ResetAsync(request.Email);
+
         if (!user.EmailConfirmed)
             return Results.Problem(statusCode: 403, title: "Email not confirmed",
                 detail: "Confirm your email address before signing in.");
@@ -789,6 +814,18 @@ public static class AuthEndpoints
 
     private static string FormatMobileDeviceName(MobileLoginRequest request) =>
         $"{request.DeviceName.Trim()} · {request.Platform.Trim().ToLowerInvariant()} {request.AppVersion.Trim()}";
+
+    // Slows a failing answer without holding a thread and without changing the answer itself: same 401, same
+    // body, whether the account exists or not. Awaiting the delay releases the thread for other requests.
+    // Called after the failure is registered, so the wait read here is the one this failing try generated.
+    private static Task DelayIfThrottledAsync(LoginThrottle throttle, string email, TimeProvider timeProvider,
+        CancellationToken cancellationToken)
+    {
+        var seconds = throttle.DelayFor(email);
+        return seconds > 0
+            ? Task.Delay(TimeSpan.FromSeconds(seconds), timeProvider, cancellationToken)
+            : Task.CompletedTask;
+    }
 
     private static Dictionary<string, string[]> ValidateLogin(LoginRequest request)
     {
