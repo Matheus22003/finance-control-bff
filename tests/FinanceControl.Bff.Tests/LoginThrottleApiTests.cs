@@ -35,6 +35,62 @@ public sealed class LoginThrottleApiTests
             "The throttle asked for no delay after the free allowance.");
     }
 
+    [Theory]
+    [InlineData("/api/v1/auth/login", BffApplicationFactory.DemoEmail)]
+    [InlineData("/api/v1/auth/login", "nobody-eleventh@example.com")]
+    [InlineData("/api/v1/auth/mobile/login", BffApplicationFactory.DemoEmail)]
+    [InlineData("/api/v1/auth/mobile/login", "nobody-eleventh@example.com")]
+    public async Task EleventhWrongTry_IsTheFirstDelayed_WithDefaultSettings(string path, string email)
+    {
+        // CL1 (D2: registering after the wait moves the first delay to the 12th try) — with the shipped defaults
+        // (10 free, 2 s each) the first ten wrong tries ask for no wait at all and the eleventh asks for 2 s, for a
+        // real account and a missing one alike (CL4: the missing account walks the same sequence try by try).
+        var (factory, clock) = WithThrottle(free: 10, secondsPerFailure: 2, maxDelay: 60, windowMinutes: 15);
+        using var client = CreateHttpsClient(factory);
+
+        for (var attempt = 1; attempt <= 10; attempt++)
+        {
+            using var wrong = await PostWrongAsync(client, path, email, "WrongPassword1!", $"198.51.100.{attempt}");
+            Assert.Equal(HttpStatusCode.Unauthorized, wrong.StatusCode);
+            Assert.Empty(clock.RequestedDelays);
+        }
+
+        using var eleventh = await PostWrongAsync(client, path, email, "WrongPassword1!", "198.51.100.11");
+        Assert.Equal(HttpStatusCode.Unauthorized, eleventh.StatusCode);
+        Assert.Equal(TimeSpan.FromSeconds(2), Assert.Single(clock.RequestedDelays));
+    }
+
+    [Fact]
+    public async Task AFailureCancelledDuringTheWait_StillCounts()
+    {
+        // CL1 (D1: registering after the wait) — a client that drops the connection mid-wait is still counted, so
+        // the abandoned attempt pays like any other. With the failure registered after the wait, the counter stayed
+        // at the free allowance and the next try was not delayed.
+        var clock = new HangingClock();
+        using var factory = WithClock(clock, free: 10, secondsPerFailure: 2, maxDelay: 60, windowMinutes: 15);
+        using var client = CreateHttpsClient(factory);
+        var throttle = factory.Services.GetRequiredService<LoginThrottle>();
+
+        for (var attempt = 1; attempt <= 10; attempt++)
+        {
+            using var wrong = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", $"198.51.100.{attempt}");
+            Assert.Equal(HttpStatusCode.Unauthorized, wrong.StatusCode);
+        }
+        Assert.Equal(0, throttle.DelayFor(BffApplicationFactory.DemoEmail));
+
+        using var cts = new CancellationTokenSource();
+        var eleventh = PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", "198.51.100.11", cancellationToken: cts.Token);
+        var requested = await clock.NextDelayRequested.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(TimeSpan.FromSeconds(2), requested);
+
+        // The client gives up while the answer is still waiting; the server never finishes that request.
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => eleventh);
+
+        // Eleven failures are on record: the abandoned try counted, so the account sits at 2 s, not back at zero.
+        Assert.Equal(2, throttle.DelayFor(BffApplicationFactory.DemoEmail));
+    }
+
     [Fact]
     public async Task CorrectPassword_IsAlwaysAccepted_EvenAtMaximumDelay()
     {
@@ -153,7 +209,13 @@ public sealed class LoginThrottleApiTests
         int free, int secondsPerFailure, int maxDelay, int windowMinutes)
     {
         var clock = new RecordingClock();
-        var factory = new BffApplicationFactory("Production", true).WithWebHostBuilder(builder =>
+        return (WithClock(clock, free, secondsPerFailure, maxDelay, windowMinutes), clock);
+    }
+
+    private static WebApplicationFactory<Program> WithClock(
+        TimeProvider clock, int free, int secondsPerFailure, int maxDelay, int windowMinutes)
+    {
+        return new BffApplicationFactory("Production", true).WithWebHostBuilder(builder =>
         {
             builder.ConfigureAppConfiguration((_, configuration) =>
                 configuration.AddInMemoryCollection(new Dictionary<string, string?>
@@ -163,9 +225,8 @@ public sealed class LoginThrottleApiTests
                     ["LoginThrottle:MaxDelaySeconds"] = maxDelay.ToString(),
                     ["LoginThrottle:WindowMinutes"] = windowMinutes.ToString()
                 }));
-            builder.ConfigureServices(services => services.AddSingleton<TimeProvider>(clock));
+            builder.ConfigureServices(services => services.AddSingleton(clock));
         });
-        return (factory, clock);
     }
 
     private static HttpClient CreateHttpsClient(WebApplicationFactory<Program> factory)
@@ -180,7 +241,7 @@ public sealed class LoginThrottleApiTests
     }
 
     private static Task<HttpResponseMessage> PostLoginAsync(HttpClient client, string email, string password,
-        string clientIp, string? forwardedFor = null)
+        string clientIp, string? forwardedFor = null, CancellationToken cancellationToken = default)
     {
         var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/login")
         {
@@ -188,10 +249,16 @@ public sealed class LoginThrottleApiTests
         };
         request.Headers.Add("X-Test-Client-IP", clientIp);
         if (forwardedFor is not null) request.Headers.Add("X-Forwarded-For", forwardedFor);
-        return client.SendAsync(request);
+        return client.SendAsync(request, cancellationToken);
     }
 
-    private static Task<HttpResponseMessage> PostMobileLoginAsync(HttpClient client, string email, string password)
+    private static Task<HttpResponseMessage> PostWrongAsync(HttpClient client, string path, string email,
+        string password, string clientIp) => path.EndsWith("/mobile/login", StringComparison.Ordinal)
+        ? PostMobileLoginAsync(client, email, password, clientIp)
+        : PostLoginAsync(client, email, password, clientIp);
+
+    private static Task<HttpResponseMessage> PostMobileLoginAsync(HttpClient client, string email, string password,
+        string clientIp = "198.51.100.10")
     {
         var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/mobile/login")
         {
@@ -205,8 +272,31 @@ public sealed class LoginThrottleApiTests
                 appVersion = "1.0.1"
             })
         };
-        request.Headers.Add("X-Test-Client-IP", "198.51.100.10");
+        request.Headers.Add("X-Test-Client-IP", clientIp);
         return client.SendAsync(request);
+    }
+}
+
+// Never fires: the request stays awaiting its answer until the client cancels or the server gives up.
+internal sealed class HangingClock : TimeProvider
+{
+    private readonly DateTimeOffset _now = DateTimeOffset.UtcNow;
+    private readonly TaskCompletionSource<TimeSpan> _next = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public Task<TimeSpan> NextDelayRequested => _next.Task;
+
+    public override DateTimeOffset GetUtcNow() => _now;
+
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        _next.TrySetResult(dueTime);
+        return new HangingTimer();
+    }
+
+    private sealed class HangingTimer : ITimer
+    {
+        public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+        public void Dispose() { }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }
 
