@@ -166,6 +166,39 @@ public sealed class FriendRequestsNeutralResponseTests
         Assert.Equal(new[] { BffDatabaseInitializer.FriendUserId }, debt.CreateCalls);
     }
 
+    // P6-3 (vazia) — a body without the email property ({}) or with it explicitly null ({"email": null}) is an
+    // empty email, not a server error: same 400 "Email is required." as "" and "   ", identical for both, no echo,
+    // nothing sent to the debt service. The base (17fee81) answered 400 here because it used
+    // string.IsNullOrWhiteSpace(request.Email); trimming the raw value directly would turn it into a 500.
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"email\":null}")]
+    [InlineData("{\"Email\":null}")]
+    public async Task P6_3_MissingOrNullEmail_IsTheSameValidationAnswerAsEmpty(string rawBody)
+    {
+        using var original = new BffApplicationFactory("Production", enableTestClientIpHeader: true);
+        var debt = new ScriptedSocialDebtClient();
+        using var factory = WithDebtClient(original, debt);
+        using var client = CreateHttpsClient(factory);
+        var demoToken = await LoginAsync(client, BffApplicationFactory.DemoEmail, ClientA);
+        var correlation = Guid.NewGuid();
+
+        using var nullResponse = await PostRawFriendRequestAsync(client, demoToken, rawBody, ClientA, correlationId: correlation);
+        using var emptyResponse = await PostFriendRequestAsync(client, demoToken, string.Empty, ClientA, correlationId: correlation);
+
+        var nullSnapshot = await CaptureAsync(nullResponse);
+        var emptySnapshot = await CaptureAsync(emptyResponse);
+
+        Assert.True(nullSnapshot.Status == (int)HttpStatusCode.BadRequest,
+            $"P6-3 body '{rawBody}': expected 400, got {nullSnapshot.Status} ({nullSnapshot.Body}).");
+        Assert.Equal("application/problem+json", nullResponse.Content.Headers.ContentType?.MediaType);
+        AssertSameObservableResponse($"P6-3 '{rawBody}' vs empty string", emptySnapshot, nullSnapshot);
+        var problem = JsonNode.Parse(nullSnapshot.Body)!.AsObject();
+        Assert.Equal("One or more validation errors occurred.", problem["title"]!.GetValue<string>());
+        Assert.Equal("Email is required.", problem["errors"]!["email"]![0]!.GetValue<string>());
+        Assert.Empty(debt.CreateCalls);
+    }
+
     // P6-4 (M4: self-request answered differently) — asking yourself is the same observable answer as asking a
     // missing address, and nothing is created.
     [Fact]
@@ -524,6 +557,31 @@ public sealed class FriendRequestsNeutralResponseTests
         var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/friends/requests")
         {
             Content = JsonContent.Create(new { email })
+        };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        request.Headers.Add("X-Test-Client-IP", clientIp);
+        if (forwardedFor is not null)
+        {
+            request.Headers.Add("X-Forwarded-For", forwardedFor);
+        }
+        if (correlationId is not null)
+        {
+            request.Headers.Add("X-Correlation-ID", correlationId.Value.ToString("D"));
+        }
+        return client.SendAsync(request);
+    }
+
+    private static Task<HttpResponseMessage> PostRawFriendRequestAsync(
+        HttpClient client,
+        string accessToken,
+        string rawJson,
+        string clientIp,
+        string? forwardedFor = null,
+        Guid? correlationId = null)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/friends/requests")
+        {
+            Content = new StringContent(rawJson, System.Text.Encoding.UTF8, "application/json")
         };
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         request.Headers.Add("X-Test-Client-IP", clientIp);

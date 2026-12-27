@@ -59,7 +59,9 @@ public static class SocialEndpoints
             {
                 // ADENDA P6-3 §2: surrounding spaces are normalised before validation, so a pasted
                 // " demo@test.local " still invites (202 and the request is created); an inner space stays invalid.
-                var email = request.Email.Trim();
+                // A body without the property ({}) or with it null ({"email": null}) is an empty email (400
+                // "Email is required."), as the base answered with string.IsNullOrWhiteSpace; never a 500.
+                var email = request.Email?.Trim() ?? string.Empty;
                 if (email.Length == 0)
                 {
                     return Results.ValidationProblem(new Dictionary<string, string[]>
