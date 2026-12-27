@@ -200,18 +200,26 @@ public static class AuthEndpoints
         BffDbContext dbContext,
         TokenService tokenService,
         RefreshTokenService refreshTokenService,
+        LoginThrottle throttle,
         IOptions<AuthSessionOptions> options,
         TimeProvider timeProvider)
     {
         var errors = ValidateLogin(request);
         if (errors.Count > 0) return Results.ValidationProblem(errors);
 
+        var throttled = await throttle.CheckAsync(request.Email);
+        if (throttled.Decision == LoginThrottleDecision.Delay)
+            return ThrottledProblem(context.Response, throttled.DelaySeconds);
+
         var user = await userManager.FindByEmailAsync(request.Email.Trim());
         if (user is null || !await userManager.CheckPasswordAsync(user, request.Password))
         {
+            await throttle.RegisterFailureAsync(request.Email);
             return Results.Problem(statusCode: 401, title: "Invalid credentials",
                 detail: "The supplied email or password is invalid.");
         }
+
+        await throttle.ResetAsync(request.Email);
 
         if (!user.EmailConfirmed)
         {
@@ -230,16 +238,27 @@ public static class AuthEndpoints
         BffDbContext dbContext,
         TokenService tokenService,
         RefreshTokenService refreshTokenService,
+        LoginThrottle throttle,
         IOptions<AuthSessionOptions> options,
         TimeProvider timeProvider)
     {
         var errors = ValidateMobileLogin(request);
         if (errors.Count > 0) return Results.ValidationProblem(errors);
 
+        var throttled = await throttle.CheckAsync(request.Email);
+        if (throttled.Decision == LoginThrottleDecision.Delay)
+            return ThrottledProblem(context.Response, throttled.DelaySeconds);
+
         var user = await userManager.FindByEmailAsync(request.Email.Trim());
         if (user is null || !await userManager.CheckPasswordAsync(user, request.Password))
+        {
+            await throttle.RegisterFailureAsync(request.Email);
             return Results.Problem(statusCode: 401, title: "Invalid credentials",
                 detail: "The supplied email or password is invalid.");
+        }
+
+        await throttle.ResetAsync(request.Email);
+
         if (!user.EmailConfirmed)
             return Results.Problem(statusCode: 403, title: "Email not confirmed",
                 detail: "Confirm your email address before signing in.");
@@ -789,6 +808,16 @@ public static class AuthEndpoints
 
     private static string FormatMobileDeviceName(MobileLoginRequest request) =>
         $"{request.DeviceName.Trim()} · {request.Platform.Trim().ToLowerInvariant()} {request.AppVersion.Trim()}";
+
+    // Generic on purpose: it does not say whether the account exists, only that this address is being tried
+    // too often. The wait is per account and expires on its own, so nobody stays locked out for good.
+    private static IResult ThrottledProblem(HttpResponse response, int delaySeconds)
+    {
+        response.Headers.RetryAfter = delaySeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return Results.Problem(statusCode: StatusCodes.Status429TooManyRequests,
+            title: "Too many attempts",
+            detail: "Too many sign-in attempts. Wait a moment and try again.");
+    }
 
     private static Dictionary<string, string[]> ValidateLogin(LoginRequest request)
     {
