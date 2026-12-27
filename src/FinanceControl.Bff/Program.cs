@@ -422,6 +422,39 @@ builder.Services.AddRateLimiter(options =>
             QueueLimit = 0,
             AutoReplenishment = true
         }));
+    // P6: friend requests are limited per authenticated account (sub), with its own policy. The declared
+    // numbers live in SocialEndpoints and can be overridden in the RateLimiting section.
+    var friendRequestsPermitLimit = builder.Configuration.GetValue(
+        "RateLimiting:FriendRequestsPermitLimit", SocialEndpoints.FriendRequestsPermitLimit);
+    if (friendRequestsPermitLimit < 1)
+    {
+        throw new InvalidOperationException(
+            "RateLimiting:FriendRequestsPermitLimit must be greater than zero.");
+    }
+
+    var friendRequestsWindowSeconds = builder.Configuration.GetValue(
+        "RateLimiting:FriendRequestsWindowSeconds", SocialEndpoints.FriendRequestsWindowSeconds);
+    if (friendRequestsWindowSeconds < 1)
+    {
+        throw new InvalidOperationException(
+            "RateLimiting:FriendRequestsWindowSeconds must be greater than zero.");
+    }
+
+    options.AddPolicy(SocialEndpoints.FriendRequestsRateLimitPolicy, context =>
+    {
+        var account = context.User.FindFirst("sub")?.Value;
+        return RateLimitPartition.GetFixedWindowLimiter(
+            account is null
+                ? $"ip:{ClientIp.PartitionKey(context.Connection.RemoteIpAddress)}"
+                : $"account:{account}",
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = friendRequestsPermitLimit,
+                Window = TimeSpan.FromSeconds(friendRequestsWindowSeconds),
+                QueueLimit = 0,
+                AutoReplenishment = true
+            });
+    });
     options.AddFinanceImportRateLimit();
 
     options.AddPolicy("ai-analysis", context => RateLimitPartition.GetFixedWindowLimiter(
@@ -446,6 +479,15 @@ builder.Services.AddRateLimiter(options =>
         }));
     options.OnRejected = async (context, _) =>
     {
+        // P6-7: only the friend-requests policy announces Retry-After, so the existing policies keep their
+        // current rejection shape. The value is always the declared window, identical for every rejection.
+        if (context.HttpContext.GetEndpoint()?.Metadata
+                .GetMetadata<EnableRateLimitingAttribute>()?.PolicyName == SocialEndpoints.FriendRequestsRateLimitPolicy)
+        {
+            context.HttpContext.Response.Headers.RetryAfter = friendRequestsWindowSeconds
+                .ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
         await Results.Problem(statusCode: StatusCodes.Status429TooManyRequests,
             title: "Too many requests",
             detail: "Too many requests were made. Try again shortly.")
