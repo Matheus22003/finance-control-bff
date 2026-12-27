@@ -374,7 +374,8 @@ builder.Services.AddRateLimiter(options =>
             "RateLimiting:AuthRefreshPermitLimit must be greater than zero.");
     }
 
-    // Directory lookup by email: 60/min slows enumeration without blocking a user typing addresses in the share flow.
+    // Directory lookup by email: keyed by the authenticated account, because behind the edge the peer address is
+    // the zrok hop and changes per request, so an address would not be a client. Anonymous calls fall back to it.
     var userSearchPermitLimit = builder.Environment.IsEnvironment("Testing") ? 1_000
         : builder.Configuration.GetValue("RateLimiting:UserSearchPermitLimit", 60);
     if (userSearchPermitLimit < 1)
@@ -405,6 +406,7 @@ builder.Services.AddRateLimiter(options =>
             AutoReplenishment = true
         }));
     options.AddPolicy("user-search", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.User.FindFirst("sub")?.Value ??
         ClientIp.PartitionKey(context.Connection.RemoteIpAddress),
         _ => new FixedWindowRateLimiterOptions
         {
