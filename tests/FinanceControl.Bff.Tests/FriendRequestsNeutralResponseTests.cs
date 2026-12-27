@@ -37,8 +37,6 @@ public sealed class FriendRequestsNeutralResponseTests
     // pinned as literals so these tests also compile against a base that does not declare them yet.
     private const int DeclaredPermitLimit = 10;
     private const int DeclaredWindowSeconds = 60;
-    private const int DeclaredAttemptsPermitLimit = 60;
-    private const int DeclaredAttemptsWindowSeconds = 60;
 
     // P6-1 (M1: explicit 404 kept) — the existing target and a missing one produce the same status, Content-Type,
     // headers and body; only the existing target reaches the debt service.
@@ -103,14 +101,6 @@ public sealed class FriendRequestsNeutralResponseTests
     [InlineData("   ", "   ", "Email is required.")]
     [InlineData("friend@test", "nao-e-email", "Email must be valid.")]
     [InlineData("friend @test.local", "nobody-3f1c5a5e-6d0b-4a8e-9a0e-6f6a1b2c3d4e @test.local", "Email must be valid.")]
-    // QA Release finding A2: domain labels that the registration policy refuses are refused here too, before any
-    // lookup, with the same 400 for an address-based input and a made-up one (the upstream 400 is never reached).
-    [InlineData("ana@-foo.com", "nobody@-foo.com", "Email must be valid.")]
-    [InlineData("ana@foo-.com", "nobody@foo-.com", "Email must be valid.")]
-    [InlineData("ana@sub.-foo.com", "nobody@sub.-foo.com", "Email must be valid.")]
-    [InlineData("ana@foo..com", "nobody@foo..com", "Email must be valid.")]
-    [InlineData("ana@foo", "nobody@foo", "Email must be valid.")]
-    [InlineData("ana@-foo.test.local", "nobody@-foo.test.local", "Email must be valid.")]
     public async Task P6_3_InvalidEmail_IsRejectedTheSameWay_WhetherOrNotTheAddressExists(
         string existingBased, string missingBased, string expectedMessage)
     {
@@ -174,39 +164,6 @@ public sealed class FriendRequestsNeutralResponseTests
         AssertSameObservableResponse("P6-3 padded real vs padded missing", missingSnapshot, realSnapshot);
         // Only the real target was handed to the debt service; the made-up address created nothing.
         Assert.Equal(new[] { BffDatabaseInitializer.FriendUserId }, debt.CreateCalls);
-    }
-
-    // P6-3 (QA Release finding A2) — an account whose stored address has an invalid domain label (a form the
-    // registration policy refuses, so it can only come from an import or a seed) is refused by the validator
-    // before any lookup: the same 400 as a made-up address, and the upstream 400 is never reached.
-    [Theory]
-    [InlineData("ana@-foo.com")]
-    [InlineData("ana@foo-.com")]
-    public async Task P6_3_InvalidDomainLabel_IsRefusedBeforeLookup_EvenForAStoredAccount(string storedEmail)
-    {
-        using var original = new BffApplicationFactory("Production", enableTestClientIpHeader: true);
-        var debt = new ScriptedSocialDebtClient();
-        using var factory = WithDebtClient(original, debt);
-        using var client = CreateHttpsClient(factory);
-        var demoToken = await LoginAsync(client, BffApplicationFactory.DemoEmail, ClientA);
-        await CreateUserAsync(factory, storedEmail, "Conta Legada");
-        var correlation = Guid.NewGuid();
-
-        var label = storedEmail[storedEmail.IndexOf('@')..];
-        using var existingResponse = await PostFriendRequestAsync(client, demoToken, storedEmail, ClientA, correlationId: correlation);
-        using var missingResponse = await PostFriendRequestAsync(
-            client, demoToken, $"nobody-{Guid.NewGuid():N}{label}", ClientA, correlationId: correlation);
-
-        var existingSnapshot = await CaptureAsync(existingResponse);
-        var missingSnapshot = await CaptureAsync(missingResponse);
-
-        Assert.True(existingSnapshot.Status == (int)HttpStatusCode.BadRequest,
-            $"P6-3 A2 '{storedEmail}': expected 400, got {existingSnapshot.Status} ({existingSnapshot.Body}).");
-        Assert.Equal("application/problem+json", existingResponse.Content.Headers.ContentType?.MediaType);
-        AssertSameObservableResponse($"P6-3 A2 '{storedEmail}' vs made-up", missingSnapshot, existingSnapshot);
-        var problem = JsonNode.Parse(existingSnapshot.Body)!.AsObject();
-        Assert.Equal("Email must be valid.", problem["errors"]!["email"]![0]!.GetValue<string>());
-        Assert.Empty(debt.CreateCalls);
     }
 
     // P6-3 (vazia) — a body without the email property ({}) or with it explicitly null ({"email": null}) is an
@@ -347,25 +304,21 @@ public sealed class FriendRequestsNeutralResponseTests
         Assert.All(debt.CreateCalls, id => Assert.Equal(targetId, id));
     }
 
-    // P6-7 (with QA Release finding A1) — the numbers are declared in code: a wide attempts bucket (60/60 s) and
-    // a narrow creations bucket (10/60 s), per authenticated account, both configurable.
+    // P6-7 / §7 — the numbers are declared in code: 10 requests per 60 s window, per authenticated account, and
+    // the configurable keys default to them.
     [Fact]
     public void P6_7_LimitNumbers_AreDeclaredInCode()
     {
         var type = typeof(SocialEndpoints);
         Assert.Equal(DeclaredPermitLimit, type.GetField("FriendRequestsPermitLimit")?.GetRawConstantValue());
         Assert.Equal(DeclaredWindowSeconds, type.GetField("FriendRequestsWindowSeconds")?.GetRawConstantValue());
-        Assert.Equal(DeclaredAttemptsPermitLimit, type.GetField("FriendRequestsAttemptsPermitLimit")?.GetRawConstantValue());
-        Assert.Equal(DeclaredAttemptsWindowSeconds, type.GetField("FriendRequestsAttemptsWindowSeconds")?.GetRawConstantValue());
         Assert.Equal("friend-requests", type.GetField("FriendRequestsRateLimitPolicy")?.GetRawConstantValue());
     }
 
-    // P6-7 (A1, a) — many failed attempts (missing targets, nothing created) do not block creations: the wide
-    // attempts bucket absorbs more failed attempts than the creations allowance (11 > 10), the narrow creations
-    // bucket is untouched, and a real request still passes. Without the two buckets the eleventh attempt was
-    // already 429 even though nothing had been created.
+    // P6-7 (M7: no limit at all) — the declared allowance passes, the next request of the same account is 429 with
+    // Retry-After equal to the declared window, and nothing reached the debt service.
     [Fact]
-    public async Task P6_7_FailedAttempts_DoNotBlockCreations()
+    public async Task P6_7_AccountLimit_AllowsTheDeclaredNumber_ThenRejectsWithRetryAfter()
     {
         using var original = new BffApplicationFactory("Production", enableTestClientIpHeader: true);
         var debt = new ScriptedSocialDebtClient();
@@ -373,97 +326,19 @@ public sealed class FriendRequestsNeutralResponseTests
         using var client = CreateHttpsClient(factory);
         var demoToken = await LoginAsync(client, BffApplicationFactory.DemoEmail, ClientA);
 
-        for (var attempt = 1; attempt <= DeclaredPermitLimit + 1; attempt++)
+        for (var attempt = 1; attempt <= DeclaredPermitLimit; attempt++)
         {
-            using var failedAttempt = await PostFriendRequestAsync(
-                client, demoToken, $"nobody-{Guid.NewGuid():N}@example.com", ClientA);
-            Assert.Equal(HttpStatusCode.Accepted, failedAttempt.StatusCode);
-        }
-        Assert.Empty(debt.CreateCalls);
-
-        // More failed attempts than the creations allowance, and the creation bucket was never charged.
-        var targetEmail = $"alvo-{Guid.NewGuid():N}@test.local";
-        var targetId = await CreateUserAsync(factory, targetEmail, "Alvo Depois Das Tentativas");
-        using var real = await PostFriendRequestAsync(client, demoToken, targetEmail, ClientA);
-        Assert.Equal(HttpStatusCode.Accepted, real.StatusCode);
-        Assert.Equal(new[] { targetId }, debt.CreateCalls);
-
-        // The attempts bucket itself is not unlimited: after its declared allowance it rejects, even a real target.
-        for (var attempt = 1; attempt <= DeclaredAttemptsPermitLimit - (DeclaredPermitLimit + 1) - 1; attempt++)
-        {
-            using var failedAttempt = await PostFriendRequestAsync(
-                client, demoToken, $"nobody-{Guid.NewGuid():N}@example.com", ClientA);
-            Assert.Equal(HttpStatusCode.Accepted, failedAttempt.StatusCode);
-        }
-        using var attemptsExhausted = await PostFriendRequestAsync(client, demoToken, targetEmail, ClientA);
-        await AssertFriendRequestsLimitedAsync(attemptsExhausted, DeclaredAttemptsWindowSeconds);
-    }
-
-    // P6-7 (A1, b) — the creations bucket limits at the declared number: the declared allowance of real requests
-    // passes, the next real request of the same account is 429 with Retry-After equal to the declared creation
-    // window, and nothing beyond the allowance reached the debt service.
-    [Fact]
-    public async Task P6_7_CreationLimit_AllowsTheDeclaredNumber_ThenRejectsWithRetryAfter()
-    {
-        using var original = new BffApplicationFactory("Production", enableTestClientIpHeader: true);
-        var debt = new ScriptedSocialDebtClient();
-        using var factory = WithDebtClient(original, debt);
-        using var client = CreateHttpsClient(factory);
-        var demoToken = await LoginAsync(client, BffApplicationFactory.DemoEmail, ClientA);
-        var targetEmails = new List<string>();
-        for (var index = 0; index < DeclaredPermitLimit + 1; index++)
-        {
-            var targetEmail = $"alvo-{index}-{Guid.NewGuid():N}@test.local";
-            await CreateUserAsync(factory, targetEmail, $"Alvo {index}");
-            targetEmails.Add(targetEmail);
-        }
-
-        for (var attempt = 0; attempt < DeclaredPermitLimit; attempt++)
-        {
-            using var allowed = await PostFriendRequestAsync(client, demoToken, targetEmails[attempt], ClientA);
-            Assert.Equal(HttpStatusCode.Accepted, allowed.StatusCode);
-        }
-        Assert.Equal(DeclaredPermitLimit, debt.CreateCalls.Length);
-
-        using var rejected = await PostFriendRequestAsync(client, demoToken, targetEmails[DeclaredPermitLimit], ClientA);
-        await AssertFriendRequestsLimitedAsync(rejected, DeclaredWindowSeconds);
-        Assert.Equal(DeclaredPermitLimit, debt.CreateCalls.Length);
-    }
-
-    // P6-7 (A1, c) — the attempts bucket also limits at its declared number, announces its own window, and its key
-    // is the account: A stays rejected from another address and with a forged forwarding header, B passes.
-    [Fact]
-    public async Task P6_7_AttemptLimit_AllowsTheDeclaredNumber_ThenRejectsWithRetryAfter()
-    {
-        using var original = new BffApplicationFactory("Production", enableTestClientIpHeader: true);
-        var debt = new ScriptedSocialDebtClient();
-        using var factory = WithDebtClient(original, debt);
-        using var client = CreateHttpsClient(factory);
-        var demoToken = await LoginAsync(client, BffApplicationFactory.DemoEmail, ClientA);
-        var friendToken = await LoginAsync(client, FriendEmail, ClientA);
-
-        for (var attempt = 1; attempt <= DeclaredAttemptsPermitLimit; attempt++)
-        {
-            using var allowed = await PostFriendRequestAsync(
-                client, demoToken, $"nobody-{Guid.NewGuid():N}@example.com", ClientA);
+            using var allowed = await PostFriendRequestAsync(client, demoToken, $"nobody-{Guid.NewGuid():N}@example.com", ClientA);
             Assert.Equal(HttpStatusCode.Accepted, allowed.StatusCode);
         }
 
         using var rejected = await PostFriendRequestAsync(client, demoToken, $"nobody-{Guid.NewGuid():N}@example.com", ClientA);
-        await AssertFriendRequestsLimitedAsync(rejected, DeclaredAttemptsWindowSeconds);
-
-        // Same account, other address and forged header: still limited. Other account, same address: passes.
-        using var otherAddress = await PostFriendRequestAsync(
-            client, demoToken, $"nobody-{Guid.NewGuid():N}@example.com", "203.0.113.77", forwardedFor: "203.0.113.77");
-        await AssertFriendRequestsLimitedAsync(otherAddress, DeclaredAttemptsWindowSeconds);
-        using var otherAccount = await PostFriendRequestAsync(
-            client, friendToken, $"nobody-{Guid.NewGuid():N}@example.com", ClientA);
-        Assert.Equal(HttpStatusCode.Accepted, otherAccount.StatusCode);
+        await AssertFriendRequestsLimitedAsync(rejected, DeclaredWindowSeconds);
         Assert.Empty(debt.CreateCalls);
     }
 
-    // P6-7 / §7 — the numbers are declared in code and overridable in configuration: both buckets honour another
-    // allowance and another window, each with its own Retry-After.
+    // P6-7 / §7 — the numbers are declared in code and overridable in configuration: another allowance and another
+    // window are honoured.
     [Fact]
     public async Task P6_7_DeclaredLimit_IsConfigurable()
     {
@@ -472,38 +347,19 @@ public sealed class FriendRequestsNeutralResponseTests
         using var factory = WithDebtClient(original, debt, new Dictionary<string, string?>
         {
             ["RateLimiting:FriendRequestsPermitLimit"] = "3",
-            ["RateLimiting:FriendRequestsWindowSeconds"] = "15",
-            ["RateLimiting:FriendRequestsAttemptsPermitLimit"] = "5",
-            ["RateLimiting:FriendRequestsAttemptsWindowSeconds"] = "20"
+            ["RateLimiting:FriendRequestsWindowSeconds"] = "15"
         });
         using var client = CreateHttpsClient(factory);
         var demoToken = await LoginAsync(client, BffApplicationFactory.DemoEmail, ClientA);
-        var friendToken = await LoginAsync(client, FriendEmail, ClientA);
 
-        // Account demo: attempts window configured to 5/20 s.
-        for (var attempt = 1; attempt <= 5; attempt++)
+        for (var attempt = 1; attempt <= 3; attempt++)
         {
             using var allowed = await PostFriendRequestAsync(client, demoToken, $"nobody-{Guid.NewGuid():N}@example.com", ClientA);
             Assert.Equal(HttpStatusCode.Accepted, allowed.StatusCode);
         }
-        using var attemptsRejected = await PostFriendRequestAsync(client, demoToken, $"nobody-{Guid.NewGuid():N}@example.com", ClientA);
-        await AssertFriendRequestsLimitedAsync(attemptsRejected, 20);
 
-        // Account friend: creations window configured to 3/15 s.
-        var targetEmails = new List<string>();
-        for (var index = 0; index < 4; index++)
-        {
-            var targetEmail = $"alvo-cfg-{index}-{Guid.NewGuid():N}@test.local";
-            await CreateUserAsync(factory, targetEmail, $"Alvo cfg {index}");
-            targetEmails.Add(targetEmail);
-        }
-        for (var attempt = 0; attempt < 3; attempt++)
-        {
-            using var allowed = await PostFriendRequestAsync(client, friendToken, targetEmails[attempt], ClientA);
-            Assert.Equal(HttpStatusCode.Accepted, allowed.StatusCode);
-        }
-        using var creationsRejected = await PostFriendRequestAsync(client, friendToken, targetEmails[3], ClientA);
-        await AssertFriendRequestsLimitedAsync(creationsRejected, 15);
+        using var rejected = await PostFriendRequestAsync(client, demoToken, $"nobody-{Guid.NewGuid():N}@example.com", ClientA);
+        await AssertFriendRequestsLimitedAsync(rejected, 15);
     }
 
     // P6-7 / §7 — a non-positive number fails at startup instead of disabling the limit silently.
@@ -511,9 +367,6 @@ public sealed class FriendRequestsNeutralResponseTests
     [InlineData("FriendRequestsPermitLimit", "0")]
     [InlineData("FriendRequestsPermitLimit", "-1")]
     [InlineData("FriendRequestsWindowSeconds", "0")]
-    [InlineData("FriendRequestsAttemptsPermitLimit", "0")]
-    [InlineData("FriendRequestsAttemptsPermitLimit", "-1")]
-    [InlineData("FriendRequestsAttemptsWindowSeconds", "0")]
     public void P6_7_InvalidLimitConfiguration_FailsAtStartup(string key, string value)
     {
         using var original = new BffApplicationFactory("Production", enableTestClientIpHeader: true);
@@ -528,9 +381,9 @@ public sealed class FriendRequestsNeutralResponseTests
         Assert.Contains(key, error.Message);
     }
 
-    // P6-8 (M8: limit keyed by IP or by a forwarding header) — the buckets follow the authenticated account:
-    // A stays limited on its creations while changing address and forging the header on every request, and B
-    // from the same address still passes.
+    // P6-8 (M8: limit keyed by IP or by a forwarding header) — the bucket follows the authenticated account:
+    // A stays limited while changing address and forging the header on every request, and B from the same address
+    // still passes.
     [Fact]
     public async Task P6_8_LimitFollowsTheAccount_NotTheAddressOrForwardedFor()
     {
@@ -540,18 +393,11 @@ public sealed class FriendRequestsNeutralResponseTests
         using var client = CreateHttpsClient(factory);
         var demoToken = await LoginAsync(client, BffApplicationFactory.DemoEmail, ClientA);
         var friendToken = await LoginAsync(client, FriendEmail, ClientA);
-        var targetEmails = new List<string>();
-        for (var index = 0; index < DeclaredPermitLimit + 4; index++)
-        {
-            var targetEmail = $"alvo-{index}-{Guid.NewGuid():N}@test.local";
-            await CreateUserAsync(factory, targetEmail, $"Alvo {index}");
-            targetEmails.Add(targetEmail);
-        }
 
-        for (var attempt = 0; attempt < DeclaredPermitLimit; attempt++)
+        for (var attempt = 1; attempt <= DeclaredPermitLimit; attempt++)
         {
             using var allowed = await PostFriendRequestAsync(
-                client, demoToken, targetEmails[attempt], ClientA, forwardedFor: ClientA);
+                client, demoToken, $"nobody-{Guid.NewGuid():N}@example.com", ClientA, forwardedFor: ClientA);
             Assert.Equal(HttpStatusCode.Accepted, allowed.StatusCode);
         }
 
@@ -560,51 +406,41 @@ public sealed class FriendRequestsNeutralResponseTests
         {
             var otherAddress = $"203.0.113.{attempt}";
             using var stillRejected = await PostFriendRequestAsync(
-                client, demoToken, targetEmails[DeclaredPermitLimit + attempt - 1], otherAddress, forwardedFor: otherAddress);
+                client, demoToken, $"nobody-{Guid.NewGuid():N}@example.com", otherAddress, forwardedFor: otherAddress);
             await AssertFriendRequestsLimitedAsync(stillRejected, DeclaredWindowSeconds);
         }
 
         // Another account, same address as A started from, no header games: passes.
         using var friendAllowed = await PostFriendRequestAsync(
-            client, friendToken, targetEmails[DeclaredPermitLimit + 3], ClientA);
+            client, friendToken, $"nobody-{Guid.NewGuid():N}@example.com", ClientA);
         Assert.Equal(HttpStatusCode.Accepted, friendAllowed.StatusCode);
 
         // And B naming A's address in the header neither inherits A's rejection nor resets A's bucket.
-        var friendSecond = $"alvo-b-{Guid.NewGuid():N}@test.local";
-        await CreateUserAsync(factory, friendSecond, "Alvo B");
         using var friendForging = await PostFriendRequestAsync(
-            client, friendToken, friendSecond, ClientA, forwardedFor: ClientA);
+            client, friendToken, $"nobody-{Guid.NewGuid():N}@example.com", ClientA, forwardedFor: ClientA);
         Assert.Equal(HttpStatusCode.Accepted, friendForging.StatusCode);
-        var demoExtra = $"alvo-a-extra-{Guid.NewGuid():N}@test.local";
-        await CreateUserAsync(factory, demoExtra, "Alvo A extra");
         using var demoAgain = await PostFriendRequestAsync(
-            client, demoToken, demoExtra, ClientA, forwardedFor: ClientA);
+            client, demoToken, $"nobody-{Guid.NewGuid():N}@example.com", ClientA, forwardedFor: ClientA);
         await AssertFriendRequestsLimitedAsync(demoAgain, DeclaredWindowSeconds);
     }
 
     // P6-9 (M9: 429 only for certain targets or with a body that distinguishes them) — the 429 is the same for a
-    // missing and an existing target, in both directions, whichever bucket produced it. Attempts and creations are
-    // configured to the same small number and window: A exhausts the attempts bucket against missing addresses;
-    // B exhausts both buckets against real targets.
+    // missing and an existing target, in both directions: A exhausts against missing addresses then tries a real
+    // one; B exhausts against a real one then tries a missing address.
     [Fact]
     public async Task P6_9_LimitResponse_IsTheSameForMissingAndExistingTargets()
     {
         using var original = new BffApplicationFactory("Production", enableTestClientIpHeader: true);
         var debt = new ScriptedSocialDebtClient();
-        using var factory = WithDebtClient(original, debt, new Dictionary<string, string?>
-        {
-            ["RateLimiting:FriendRequestsPermitLimit"] = "3",
-            ["RateLimiting:FriendRequestsWindowSeconds"] = "60",
-            ["RateLimiting:FriendRequestsAttemptsPermitLimit"] = "3",
-            ["RateLimiting:FriendRequestsAttemptsWindowSeconds"] = "60"
-        });
+        using var factory = WithDebtClient(original, debt);
         using var client = CreateHttpsClient(factory);
         var demoToken = await LoginAsync(client, BffApplicationFactory.DemoEmail, ClientA);
         var friendToken = await LoginAsync(client, FriendEmail, ClientA);
         var correlation = Guid.NewGuid();
+        var limit = DeclaredPermitLimit;
 
-        // A exhausts its attempts bucket hammering missing targets.
-        for (var attempt = 1; attempt <= 3; attempt++)
+        // A exhausts its allowance hammering a missing target.
+        for (var attempt = 1; attempt <= limit; attempt++)
         {
             using var allowed = await PostFriendRequestAsync(
                 client, demoToken, $"nobody-{Guid.NewGuid():N}@example.com", ClientA);
@@ -614,28 +450,19 @@ public sealed class FriendRequestsNeutralResponseTests
         using var aOnMissingTarget = await PostFriendRequestAsync(
             client, demoToken, $"nobody-{Guid.NewGuid():N}@example.com", ClientA, correlationId: correlation);
 
-        // B exhausts both buckets against real targets.
-        var targetEmails = new List<string>();
-        for (var index = 0; index < 3; index++)
-        {
-            var targetEmail = $"alvo-{index}-{Guid.NewGuid():N}@test.local";
-            await CreateUserAsync(factory, targetEmail, $"Alvo {index}");
-            targetEmails.Add(targetEmail);
-        }
-        for (var attempt = 0; attempt < 3; attempt++)
+        // B exhausts its allowance against a real target.
+        for (var attempt = 1; attempt <= limit; attempt++)
         {
             using var allowed = await PostFriendRequestAsync(
-                client, friendToken, targetEmails[attempt], ClientA);
+                client, friendToken, BffApplicationFactory.DemoEmail, ClientA);
             Assert.Equal(HttpStatusCode.Accepted, allowed.StatusCode);
         }
         using var bOnMissingTarget = await PostFriendRequestAsync(
             client, friendToken, $"nobody-{Guid.NewGuid():N}@example.com", ClientA, correlationId: correlation);
-        var extraTarget = $"alvo-extra-{Guid.NewGuid():N}@test.local";
-        await CreateUserAsync(factory, extraTarget, "Alvo extra");
         using var bOnRealTarget = await PostFriendRequestAsync(
-            client, friendToken, extraTarget, ClientA, correlationId: correlation);
+            client, friendToken, BffApplicationFactory.DemoEmail, ClientA, correlationId: correlation);
 
-        await AssertFriendRequestsLimitedAsync(aOnRealTarget, 60);
+        await AssertFriendRequestsLimitedAsync(aOnRealTarget, DeclaredWindowSeconds);
         var expected = await CaptureAsync(aOnRealTarget);
         foreach (var (name, response) in new (string, HttpResponseMessage)[]
                  {
@@ -644,7 +471,7 @@ public sealed class FriendRequestsNeutralResponseTests
                      ("B on real target", bOnRealTarget)
                  })
         {
-            await AssertFriendRequestsLimitedAsync(response, 60);
+            await AssertFriendRequestsLimitedAsync(response, DeclaredWindowSeconds);
             AssertSameObservableResponse($"P6-9 {name} vs A on real target", expected, await CaptureAsync(response));
         }
     }

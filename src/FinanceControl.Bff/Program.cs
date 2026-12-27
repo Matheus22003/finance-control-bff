@@ -289,18 +289,6 @@ builder.Services.AddAuthorizationBuilder()
 builder.Services.AddSignalR();
 builder.Services.AddSingleton<IUserIdProvider, NotificationUserIdProvider>();
 builder.Services.AddSingleton(TimeProvider.System);
-// P6-7 with QA Release finding A1: two buckets per account for friend requests (attempts and creations).
-// Read from the final configuration when the singleton is resolved; ValidateFriendRequestsLimiter below runs
-// at startup so a non-positive number fails fast instead of disabling a bucket silently.
-builder.Services.AddSingleton(serviceProvider =>
-{
-    var configuration = serviceProvider.GetRequiredService<IConfiguration>();
-    return new FriendRequestsLimiter(
-        configuration.GetValue("RateLimiting:FriendRequestsAttemptsPermitLimit", SocialEndpoints.FriendRequestsAttemptsPermitLimit),
-        configuration.GetValue("RateLimiting:FriendRequestsAttemptsWindowSeconds", SocialEndpoints.FriendRequestsAttemptsWindowSeconds),
-        configuration.GetValue("RateLimiting:FriendRequestsPermitLimit", SocialEndpoints.FriendRequestsPermitLimit),
-        configuration.GetValue("RateLimiting:FriendRequestsWindowSeconds", SocialEndpoints.FriendRequestsWindowSeconds));
-});
 builder.Services.AddScoped<ConfirmationEmailOutboxQueue>();
 builder.Services.AddScoped<ConfirmationEmailOutboxProcessor>();
 if (ConfirmationEmailOutboxWorkerRegistration.IsEnabled(builder.Environment, builder.Configuration))
@@ -434,6 +422,39 @@ builder.Services.AddRateLimiter(options =>
             QueueLimit = 0,
             AutoReplenishment = true
         }));
+    // P6: friend requests are limited per authenticated account (sub), with its own policy. The declared
+    // numbers live in SocialEndpoints and can be overridden in the RateLimiting section.
+    var friendRequestsPermitLimit = builder.Configuration.GetValue(
+        "RateLimiting:FriendRequestsPermitLimit", SocialEndpoints.FriendRequestsPermitLimit);
+    if (friendRequestsPermitLimit < 1)
+    {
+        throw new InvalidOperationException(
+            "RateLimiting:FriendRequestsPermitLimit must be greater than zero.");
+    }
+
+    var friendRequestsWindowSeconds = builder.Configuration.GetValue(
+        "RateLimiting:FriendRequestsWindowSeconds", SocialEndpoints.FriendRequestsWindowSeconds);
+    if (friendRequestsWindowSeconds < 1)
+    {
+        throw new InvalidOperationException(
+            "RateLimiting:FriendRequestsWindowSeconds must be greater than zero.");
+    }
+
+    options.AddPolicy(SocialEndpoints.FriendRequestsRateLimitPolicy, context =>
+    {
+        var account = context.User.FindFirst("sub")?.Value;
+        return RateLimitPartition.GetFixedWindowLimiter(
+            account is null
+                ? $"ip:{ClientIp.PartitionKey(context.Connection.RemoteIpAddress)}"
+                : $"account:{account}",
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = friendRequestsPermitLimit,
+                Window = TimeSpan.FromSeconds(friendRequestsWindowSeconds),
+                QueueLimit = 0,
+                AutoReplenishment = true
+            });
+    });
     options.AddFinanceImportRateLimit();
 
     options.AddPolicy("ai-analysis", context => RateLimitPartition.GetFixedWindowLimiter(
@@ -458,6 +479,15 @@ builder.Services.AddRateLimiter(options =>
         }));
     options.OnRejected = async (context, _) =>
     {
+        // P6-7: only the friend-requests policy announces Retry-After, so the existing policies keep their
+        // current rejection shape. The value is always the declared window, identical for every rejection.
+        if (context.HttpContext.GetEndpoint()?.Metadata
+                .GetMetadata<EnableRateLimitingAttribute>()?.PolicyName == SocialEndpoints.FriendRequestsRateLimitPolicy)
+        {
+            context.HttpContext.Response.Headers.RetryAfter = friendRequestsWindowSeconds
+                .ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
         await Results.Problem(statusCode: StatusCodes.Status429TooManyRequests,
             title: "Too many requests",
             detail: "Too many requests were made. Try again shortly.")
@@ -487,7 +517,6 @@ builder.Services.PostConfigure<ForwardedHeadersOptions>(options =>
     ReverseProxyConfiguration.Configure(builder.Configuration, options));
 
 var app = builder.Build();
-FinanceControl.Bff.Endpoints.SocialEndpoints.ValidateFriendRequestsLimiter(app.Configuration);
 
 if (!builder.Configuration.GetValue<bool>("Testing:SkipDatabaseInitialization"))
 {

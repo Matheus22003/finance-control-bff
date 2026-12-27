@@ -24,9 +24,7 @@ public static class EmailAddressPolicy
         "test"
     };
 
-    // P6-3: the same syntax rules as the registration policy, optionally without the reserved top-level domain
-    // refusal, so the friend-request validator can reuse it instead of drifting from what the product emits.
-    public static bool IsValid(string? email, bool allowReservedTopLevelDomains = false)
+    public static bool IsValid(string? email)
     {
         if (string.IsNullOrEmpty(email) || email.Length > 254 || email.Any(char.IsWhiteSpace)) return false;
 
@@ -69,7 +67,7 @@ public static class EmailAddressPolicy
 
         var topLevelDomain = labels[^1];
         return IsValidTopLevelDomain(topLevelDomain) &&
-            (allowReservedTopLevelDomains || !ReservedTopLevelDomains.Contains(topLevelDomain));
+            !ReservedTopLevelDomains.Contains(topLevelDomain);
     }
 
     private static bool IsValidTopLevelDomain(string label) =>
