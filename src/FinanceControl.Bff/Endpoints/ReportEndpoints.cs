@@ -157,7 +157,11 @@ public static class ReportEndpoints
             new ReportHighlights(
                 RoundCurrency(finance.TotalIncome / period.MonthCount),
                 RoundCurrency(finance.TotalExpenses / period.MonthCount),
-                financeMonths.MaxBy(month => month.Balance)?.ReferenceMonth,
+                // UX-009b: the best month is the highest balance among the months that had movement; a month
+                // with no income and no expense is never highlighted, and with none the highlight is null.
+                financeMonths
+                    .Where(month => month.TotalIncome != 0m || month.TotalExpenses != 0m)
+                    .MaxBy(month => month.Balance)?.ReferenceMonth,
                 finance.ExpenseCategories.MaxBy(category => category.Amount)?.Name));
     }
 
