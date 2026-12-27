@@ -69,6 +69,17 @@ jobs:
           fail-on: ERR
           err-ignore: openapi/oasdiff-err-ignore.txt
 
+      # Portao do contrato do P6. A excecao textual do oasdiff casa a mensagem, nao o
+      # destino: ela perdoaria 201->204 ou um 200 com corpo. Este passo le o contrato do
+      # HEAD e exige, so para POST /api/v1/friends/requests, que o 201 tenha saido e que
+      # a resposta seja 202 SEM corpo. Sem rede, sem dependencias (python3 do runner).
+      # Dona: Infra Operations (Finance Control). Revisto pela QA Release no parecer do PR.
+      # Expira: retirada do POST /api/v1/friends/requests (P6-v2) — remover com a rota.
+      - name: Exigir 202 vazio em POST /api/v1/friends/requests (P6)
+        if: github.event_name == 'pull_request' && steps.base-contract.outputs.exists == 'true'
+        shell: bash
+        run: python3 scripts/exigir-contrato-p6.py openapi/openapi-v1.json
+
       - name: Configurar .NET
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
