@@ -1,134 +1,131 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
-using System.Linq;
 using System.Text.Json;
+using FinanceControl.Bff.Auth;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace FinanceControl.Bff.Tests;
 
-// End to end for the sign-in throttle: it is keyed by the account (the normalized e-mail), not by the address,
-// because behind the edge the address is the zrok hop and rotates per request. These prove the three properties
-// the Muse asked for: brute force on one account is held even when the address changes; the owner is never locked
-// out for good; other accounts do not pay.
+// End to end for the sign-in throttle (contract CRITERIOS-LOGIN-PROTECAO-POR-CONTA-20261227, CL1-CL12): keyed by
+// the normalized e-mail, never by the address; the failure is delayed and the answer is unchanged; a correct
+// password is always accepted. A recording clock replaces TimeProvider so the measured wait is the one the app
+// asked for, not the machine's real elapsed time (no sleep in the assertions).
 public sealed class LoginThrottleApiTests
 {
     [Fact]
     public async Task BruteForceOnOneAccount_IsHeldEvenWhenTheAddressChangesOnEveryRequest()
     {
-        using var factory = WithThrottle(free: 2, secondsPerFailure: 30, maxDelay: 120, windowMinutes: 15);
+        // CL2 (M1: key by address) — a new IP and forged header on every try do not reset the wait.
+        var (factory, clock) = WithThrottle(free: 2, secondsPerFailure: 30, maxDelay: 120, windowMinutes: 15);
         using var client = CreateHttpsClient(factory);
 
-        // Two wrong tries are free; the third is served too, and once that failure is counted the wait starts.
-        for (var attempt = 1; attempt <= 3; attempt++)
+        for (var attempt = 1; attempt <= 4; attempt++)
         {
-            using var wrong = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", $"198.51.100.{attempt}");
+            using var wrong = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!",
+                clientIp: $"198.51.100.{attempt}", forwardedFor: $"203.0.113.{attempt}");
             Assert.Equal(HttpStatusCode.Unauthorized, wrong.StatusCode);
         }
 
-        using var held = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", "198.51.100.50");
-        Assert.Equal(HttpStatusCode.TooManyRequests, held.StatusCode);
-
-        // A different address does not reset it, and neither does the correct password: the wait is the account's.
-        using var otherAddress = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", "203.0.113.9");
-        Assert.Equal(HttpStatusCode.TooManyRequests, otherAddress.StatusCode);
-        using var withCorrectPassword = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, BffApplicationFactory.DemoPassword, "203.0.113.9");
-        Assert.Equal(HttpStatusCode.TooManyRequests, withCorrectPassword.StatusCode);
+        // Past the free allowance, the failing answer is delayed; the wait is recorded and grows.
+        Assert.True(clock.RequestedDelays.Any(delay => delay > TimeSpan.Zero),
+            "The throttle asked for no delay after the free allowance.");
     }
 
     [Fact]
-    public async Task ThrottledResponse_IsGenericAndCarriesRetryAfter()
+    public async Task CorrectPassword_IsAlwaysAccepted_EvenAtMaximumDelay()
     {
-        using var factory = WithThrottle(free: 0, secondsPerFailure: 30, maxDelay: 120, windowMinutes: 15);
+        // CL10 (M7: block the success) — the account is slow, but the right password still returns 200 with a token.
+        var (factory, clock) = WithThrottle(free: 0, secondsPerFailure: 30, maxDelay: 120, windowMinutes: 15);
         using var client = CreateHttpsClient(factory);
 
-        using var first = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", "198.51.100.10");
-        Assert.Equal(HttpStatusCode.Unauthorized, first.StatusCode);
+        for (var attempt = 1; attempt <= 5; attempt++)
+        {
+            using var wrong = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", "198.51.100.10");
+            Assert.Equal(HttpStatusCode.Unauthorized, wrong.StatusCode);
+        }
 
-        using var wrong = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", "198.51.100.10");
-        Assert.Equal(HttpStatusCode.TooManyRequests, wrong.StatusCode);
-
-        Assert.Equal("application/problem+json", wrong.Content.Headers.ContentType?.MediaType);
-        Assert.NotNull(wrong.Headers.RetryAfter);
-        var body = await wrong.Content.ReadAsStringAsync();
-        using var document = JsonDocument.Parse(body);
-        Assert.Equal(429, document.RootElement.GetProperty("status").GetInt32());
-        Assert.Equal("Too many attempts", document.RootElement.GetProperty("title").GetString());
-        // No oracle: the body says nothing about whether the account exists.
-        Assert.DoesNotContain(BffApplicationFactory.DemoEmail, body, StringComparison.OrdinalIgnoreCase);
+        using var correct = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, BffApplicationFactory.DemoPassword, "198.51.100.10");
+        Assert.Equal(HttpStatusCode.OK, correct.StatusCode);
+        var login = await correct.Content.ReadFromJsonAsync<FinanceControl.Bff.Contracts.Auth.LoginResponse>();
+        Assert.False(string.IsNullOrWhiteSpace(login?.AccessToken));
     }
 
     [Fact]
-    public async Task UnknownAccount_AndRealAccount_BehaveTheSame_SoTheBodyIsNoOracle()
+    public async Task UnknownAccount_AndRealAccount_GetTheSameAnswerAndTheSameDelay()
     {
-        using var factory = WithThrottle(free: 0, secondsPerFailure: 30, maxDelay: 120, windowMinutes: 15);
+        // CL4 (M3: delay only real accounts) and CL5 (M5 body) — the missing account is not an oracle.
+        var (factory, clock) = WithThrottle(free: 0, secondsPerFailure: 30, maxDelay: 120, windowMinutes: 15);
         using var client = CreateHttpsClient(factory);
 
-        using var realFirst = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", "198.51.100.10");
-        using var unknownFirst = await PostLoginAsync(client, "nobody-here@example.com", "WrongPassword1!", "198.51.100.11");
-        Assert.Equal(realFirst.StatusCode, unknownFirst.StatusCode);
-
+        var unknown = $"nobody-{Guid.NewGuid():N}@example.com";
         using var real = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", "198.51.100.10");
-        using var unknown = await PostLoginAsync(client, "nobody-here@example.com", "WrongPassword1!", "198.51.100.11");
-        Assert.Equal(HttpStatusCode.TooManyRequests, real.StatusCode);
-        Assert.Equal(HttpStatusCode.TooManyRequests, unknown.StatusCode);
-        // Same body apart from the per-request trace id: existing and missing accounts are indistinguishable.
+        using var missing = await PostLoginAsync(client, unknown, "WrongPassword1!", "198.51.100.11");
+        Assert.Equal(HttpStatusCode.Unauthorized, real.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, missing.StatusCode);
         Assert.Equal(
             WithoutTraceId(await real.Content.ReadAsStringAsync()),
-            WithoutTraceId(await unknown.Content.ReadAsStringAsync()));
+            WithoutTraceId(await missing.Content.ReadAsStringAsync()));
+
+        // Same number of failures: the delay the app asks for is the same for both accounts.
+        var throttle = factory.Services.GetRequiredService<LoginThrottle>();
+        Assert.Equal(throttle.DelayFor(BffApplicationFactory.DemoEmail), throttle.DelayFor(unknown));
+        Assert.True(throttle.DelayFor(unknown) > 0);
     }
 
     [Fact]
     public async Task OtherAccounts_AreNotAffectedByOneAccountsFailures()
     {
-        using var factory = WithThrottle(free: 0, secondsPerFailure: 30, maxDelay: 120, windowMinutes: 15);
+        // CL3 (M1 shared key) — the friend signs in normally while the demo account is throttled.
+        var (factory, clock) = WithThrottle(free: 0, secondsPerFailure: 30, maxDelay: 120, windowMinutes: 15);
         using var client = CreateHttpsClient(factory);
 
-        using var demoTry = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", "198.51.100.10");
-        Assert.Equal(HttpStatusCode.Unauthorized, demoTry.StatusCode);
         using var demoWrong = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", "198.51.100.10");
-        Assert.Equal(HttpStatusCode.TooManyRequests, demoWrong.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, demoWrong.StatusCode);
 
-        using var friendOk = await PostLoginAsync(client, "friend@test.local", BffApplicationFactory.DemoPassword, "198.51.100.11");
+        var throttle = factory.Services.GetRequiredService<LoginThrottle>();
+        Assert.Equal(0, throttle.DelayFor("friend@test.local"));
+
+        using var friendOk = await PostLoginAsync(client, "friend@test.local", BffApplicationFactory.DemoPassword, "198.51.100.10");
         Assert.Equal(HttpStatusCode.OK, friendOk.StatusCode);
     }
 
-    // A successful sign-in clears the failures: the owner who remembers the password is not left half-throttled.
     [Fact]
     public async Task SuccessfulSignIn_ResetsTheAccountsFailures()
     {
-        using var factory = WithThrottle(free: 1, secondsPerFailure: 60, maxDelay: 120, windowMinutes: 15);
+        // CL6 (M4: no reset on success) — after a correct password the free allowance is back.
+        var (factory, clock) = WithThrottle(free: 1, secondsPerFailure: 60, maxDelay: 120, windowMinutes: 15);
         using var client = CreateHttpsClient(factory);
 
-        // One free failure, then the correct password: the counter goes back to zero.
         using var wrong = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", "198.51.100.10");
         Assert.Equal(HttpStatusCode.Unauthorized, wrong.StatusCode);
         using var ok = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, BffApplicationFactory.DemoPassword, "198.51.100.10");
         Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
 
-        // The free allowance is available again: two more wrong tries are 401. Without the reset the account
-        // would already carry one failure, so the second of these would come back 429.
-        for (var attempt = 1; attempt <= 2; attempt++)
-        {
-            using var wrongAgain = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", $"198.51.100.{10 + attempt}");
-            Assert.Equal(HttpStatusCode.Unauthorized, wrongAgain.StatusCode);
-        }
-        using var throttle = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", "198.51.100.20");
-        Assert.Equal(HttpStatusCode.TooManyRequests, throttle.StatusCode);
+        var throttle = factory.Services.GetRequiredService<LoginThrottle>();
+        Assert.Equal(0, throttle.DelayFor(BffApplicationFactory.DemoEmail));
+        Assert.Equal(0, throttle.TrackedAccounts);
     }
 
-    private static WebApplicationFactory<Program> WithThrottle(int free, int secondsPerFailure, int maxDelay,
-        int windowMinutes) =>
-        new BffApplicationFactory("Production", enableTestClientIpHeader: true)
-            .WithWebHostBuilder(builder => builder.ConfigureAppConfiguration((_, configuration) =>
-                configuration.AddInMemoryCollection(new Dictionary<string, string?>
-                {
-                    ["LoginThrottle:FreeAttempts"] = free.ToString(),
-                    ["LoginThrottle:SecondsPerFailure"] = secondsPerFailure.ToString(),
-                    ["LoginThrottle:MaxDelaySeconds"] = maxDelay.ToString(),
-                    ["LoginThrottle:WindowMinutes"] = windowMinutes.ToString()
-                })));
+    [Fact]
+    public async Task MobileLogin_RegistersFailureAndResetsOnSuccess_LikeTheWebLogin()
+    {
+        // CL12 (M: instrument only the web login).
+        var (factory, clock) = WithThrottle(free: 0, secondsPerFailure: 30, maxDelay: 120, windowMinutes: 15);
+        using var client = CreateHttpsClient(factory);
+        var throttle = factory.Services.GetRequiredService<LoginThrottle>();
+
+        using var wrong = await PostMobileLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!");
+        Assert.Equal(HttpStatusCode.Unauthorized, wrong.StatusCode);
+        Assert.True(throttle.DelayFor(BffApplicationFactory.DemoEmail) > 0);
+
+        using var correct = await PostMobileLoginAsync(client, BffApplicationFactory.DemoEmail, BffApplicationFactory.DemoPassword);
+        Assert.Equal(HttpStatusCode.OK, correct.StatusCode);
+        Assert.Equal(0, throttle.TrackedAccounts);
+    }
 
     private static string WithoutTraceId(string body)
     {
@@ -137,6 +134,26 @@ public sealed class LoginThrottleApiTests
             .Where(field => field.Name is not ("traceId" or "correlationId"))
             .Select(field => $"{field.Name}={field.Value.GetRawText()}");
         return string.Join(";", fields);
+    }
+
+    // Each factory gets its own recording clock so the tests read the wait the app asked for without sleeping.
+    private static (WebApplicationFactory<Program> Factory, RecordingClock Clock) WithThrottle(
+        int free, int secondsPerFailure, int maxDelay, int windowMinutes)
+    {
+        var clock = new RecordingClock();
+        var factory = new BffApplicationFactory("Production", true).WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureAppConfiguration((_, configuration) =>
+                configuration.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["LoginThrottle:FreeAttempts"] = free.ToString(),
+                    ["LoginThrottle:SecondsPerFailure"] = secondsPerFailure.ToString(),
+                    ["LoginThrottle:MaxDelaySeconds"] = maxDelay.ToString(),
+                    ["LoginThrottle:WindowMinutes"] = windowMinutes.ToString()
+                }));
+            builder.ConfigureServices(services => services.AddSingleton<TimeProvider>(clock));
+        });
+        return (factory, clock);
     }
 
     private static HttpClient CreateHttpsClient(WebApplicationFactory<Program> factory)
@@ -150,13 +167,59 @@ public sealed class LoginThrottleApiTests
         return client;
     }
 
-    private static Task<HttpResponseMessage> PostLoginAsync(HttpClient client, string email, string password, string clientIp)
+    private static Task<HttpResponseMessage> PostLoginAsync(HttpClient client, string email, string password,
+        string clientIp, string? forwardedFor = null)
     {
         var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/login")
         {
             Content = JsonContent.Create(new { email, password })
         };
         request.Headers.Add("X-Test-Client-IP", clientIp);
+        if (forwardedFor is not null) request.Headers.Add("X-Forwarded-For", forwardedFor);
         return client.SendAsync(request);
+    }
+
+    private static Task<HttpResponseMessage> PostMobileLoginAsync(HttpClient client, string email, string password)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/mobile/login")
+        {
+            Content = JsonContent.Create(new
+            {
+                email,
+                password,
+                deviceInstallationId = "6f1b2c3d-4e5f-4a6b-8c9d-0e1f2a3b4c5d",
+                deviceName = "Pixel QA",
+                platform = "android",
+                appVersion = "1.0.1"
+            })
+        };
+        request.Headers.Add("X-Test-Client-IP", "198.51.100.10");
+        return client.SendAsync(request);
+    }
+}
+
+internal sealed class RecordingClock : TimeProvider
+{
+    private DateTimeOffset _now = DateTimeOffset.UtcNow;
+    public List<TimeSpan> RequestedDelays { get; } = [];
+
+    public override DateTimeOffset GetUtcNow() => _now;
+
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        RequestedDelays.Add(dueTime);
+        // Fire at once so no real time passes; the recording is what the assertions read.
+        callback(state);
+        return NoopTimer.Instance;
+    }
+
+    public void Advance(TimeSpan by) => _now += by;
+
+    private sealed class NoopTimer : ITimer
+    {
+        public static readonly NoopTimer Instance = new();
+        public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+        public void Dispose() { }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }

@@ -39,11 +39,9 @@ public static class AuthEndpoints
                 "duplicate email.")
             .Produces<RegistrationResponse>(202).ProducesValidationProblem().ProducesProblem(429);
         group.MapPost("/auth/login", Login).AllowAnonymous().RequireRateLimiting("auth-sensitive").WithTags("Auth")
-            .Produces<LoginResponse>().ProducesValidationProblem().ProducesProblem(401).ProducesProblem(403)
-            .ProducesProblem(StatusCodes.Status429TooManyRequests);
+            .Produces<LoginResponse>().ProducesValidationProblem().ProducesProblem(401).ProducesProblem(403);
         group.MapPost("/auth/mobile/login", MobileLogin).AllowAnonymous().RequireRateLimiting("auth-sensitive").WithTags("Mobile Auth")
-            .Produces<MobileSessionResponse>().ProducesValidationProblem().ProducesProblem(401).ProducesProblem(403)
-            .ProducesProblem(StatusCodes.Status429TooManyRequests);
+            .Produces<MobileSessionResponse>().ProducesValidationProblem().ProducesProblem(401).ProducesProblem(403);
         group.MapPost("/auth/mobile/refresh", MobileRefresh).AllowAnonymous().RequireRateLimiting("auth-refresh").WithTags("Mobile Auth")
             .Produces<MobileSessionResponse>().ProducesValidationProblem().ProducesProblem(401);
         group.MapPost("/auth/mobile/logout", MobileLogout).AllowAnonymous().RequireRateLimiting("auth-refresh").WithTags("Mobile Auth")
@@ -204,18 +202,19 @@ public static class AuthEndpoints
         RefreshTokenService refreshTokenService,
         LoginThrottle throttle,
         IOptions<AuthSessionOptions> options,
-        TimeProvider timeProvider)
+        TimeProvider timeProvider,
+        CancellationToken cancellationToken)
     {
         var errors = ValidateLogin(request);
         if (errors.Count > 0) return Results.ValidationProblem(errors);
 
-        var throttled = await throttle.CheckAsync(request.Email);
-        if (throttled.Decision == LoginThrottleDecision.Delay)
-            return ThrottledProblem(context.Response, throttled.DelaySeconds);
-
+        // Credentials first: a correct password is always accepted, however slow the account has become. Only the
+        // failure is delayed, and that delay is the same whether or not the account exists, so neither the status
+        // nor the wait is an oracle for existence.
         var user = await userManager.FindByEmailAsync(request.Email.Trim());
         if (user is null || !await userManager.CheckPasswordAsync(user, request.Password))
         {
+            await DelayIfThrottledAsync(throttle, request.Email, timeProvider, cancellationToken);
             await throttle.RegisterFailureAsync(request.Email);
             return Results.Problem(statusCode: 401, title: "Invalid credentials",
                 detail: "The supplied email or password is invalid.");
@@ -242,18 +241,19 @@ public static class AuthEndpoints
         RefreshTokenService refreshTokenService,
         LoginThrottle throttle,
         IOptions<AuthSessionOptions> options,
-        TimeProvider timeProvider)
+        TimeProvider timeProvider,
+        CancellationToken cancellationToken)
     {
         var errors = ValidateMobileLogin(request);
         if (errors.Count > 0) return Results.ValidationProblem(errors);
 
-        var throttled = await throttle.CheckAsync(request.Email);
-        if (throttled.Decision == LoginThrottleDecision.Delay)
-            return ThrottledProblem(context.Response, throttled.DelaySeconds);
-
+        // Credentials first: a correct password is always accepted, however slow the account has become. Only the
+        // failure is delayed, and that delay is the same whether or not the account exists, so neither the status
+        // nor the wait is an oracle for existence.
         var user = await userManager.FindByEmailAsync(request.Email.Trim());
         if (user is null || !await userManager.CheckPasswordAsync(user, request.Password))
         {
+            await DelayIfThrottledAsync(throttle, request.Email, timeProvider, cancellationToken);
             await throttle.RegisterFailureAsync(request.Email);
             return Results.Problem(statusCode: 401, title: "Invalid credentials",
                 detail: "The supplied email or password is invalid.");
@@ -811,14 +811,15 @@ public static class AuthEndpoints
     private static string FormatMobileDeviceName(MobileLoginRequest request) =>
         $"{request.DeviceName.Trim()} · {request.Platform.Trim().ToLowerInvariant()} {request.AppVersion.Trim()}";
 
-    // Generic on purpose: it does not say whether the account exists, only that this address is being tried
-    // too often. The wait is per account and expires on its own, so nobody stays locked out for good.
-    private static IResult ThrottledProblem(HttpResponse response, int delaySeconds)
+    // Slows a failing answer without holding a thread and without changing the answer itself: same 401, same
+    // body, whether the account exists or not. Awaiting the delay releases the thread for other requests.
+    private static Task DelayIfThrottledAsync(LoginThrottle throttle, string email, TimeProvider timeProvider,
+        CancellationToken cancellationToken)
     {
-        response.Headers.RetryAfter = delaySeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        return Results.Problem(statusCode: StatusCodes.Status429TooManyRequests,
-            title: "Too many attempts",
-            detail: "Too many sign-in attempts. Wait a moment and try again.");
+        var seconds = throttle.DelayFor(email);
+        return seconds > 0
+            ? Task.Delay(TimeSpan.FromSeconds(seconds), timeProvider, cancellationToken)
+            : Task.CompletedTask;
     }
 
     private static Dictionary<string, string[]> ValidateLogin(LoginRequest request)

@@ -3,60 +3,41 @@ using Microsoft.Extensions.Options;
 
 namespace FinanceControl.Bff.Auth;
 
-public enum LoginThrottleDecision
-{
-    Serve,
-    Delay
-}
-
-public readonly record struct LoginThrottleOutcome(LoginThrottleDecision Decision, int DelaySeconds)
-{
-    public static LoginThrottleOutcome Allow => new(LoginThrottleDecision.Serve, 0);
-}
-
 /// <summary>
-/// In-memory, per-account failure counter. It never blocks an account: once the free attempts are spent it asks
-/// the caller to wait a few seconds before trying again, and the wait grows with the failures and is capped. The
-/// record also expires, so an owner who stops guessing returns to zero without anyone unlocking anything.
-/// Process-local and rebuilt on restart by design: losing the counters weakens the delay for a moment, it does
-/// not lock anybody out, which is the safer failure for an authentication path.
+/// In-memory, per-account failure counter, keyed by the normalized e-mail so existing and missing accounts take
+/// exactly the same path. It never refuses a sign-in: once the free attempts are spent it asks the caller to wait
+/// before answering, and the wait grows with the failures up to a cap. Records expire, so an owner who stops
+/// guessing returns to zero without anyone unlocking anything, and the store has a fixed ceiling with the oldest
+/// entry evicted first, so a flood of distinct addresses cannot grow memory without bound.
 /// </summary>
 public sealed class LoginThrottle(IOptions<LoginThrottleOptions> options, TimeProvider timeProvider)
 {
     private readonly LoginThrottleOptions _options = options.Value;
     private readonly ConcurrentDictionary<string, Attempt> _attempts = new(StringComparer.Ordinal);
+    private readonly object _pruneGate = new();
 
     public static string KeyFor(string email) => email.Trim().ToLowerInvariant();
 
-    public Task<LoginThrottleOutcome> CheckAsync(string email, CancellationToken cancellationToken = default)
+    /// <summary>Number of tracked accounts; bounded by <see cref="LoginThrottleOptions.MaxEntries"/>.</summary>
+    public int TrackedAccounts => _attempts.Count;
+
+    /// <summary>Seconds this account must wait before its next answer; 0 within the free allowance.</summary>
+    public int DelayFor(string email)
     {
-        var key = KeyFor(email);
         var now = timeProvider.GetUtcNow();
-        if (!_attempts.TryGetValue(key, out var attempt)) return Task.FromResult(LoginThrottleOutcome.Allow);
-
-        if (now - attempt.LastFailure >= TimeSpan.FromMinutes(_options.WindowMinutes))
-        {
-            _attempts.TryRemove(key, out _);
-            return Task.FromResult(LoginThrottleOutcome.Allow);
-        }
-
-        var delay = DelayFor(attempt.Failures);
-        if (delay <= 0) return Task.FromResult(LoginThrottleOutcome.Allow);
-
-        var wait = attempt.LastFailure.AddSeconds(delay) - now;
-        return Task.FromResult(wait > TimeSpan.Zero
-            ? new LoginThrottleOutcome(LoginThrottleDecision.Delay, (int)Math.Ceiling(wait.TotalSeconds))
-            : LoginThrottleOutcome.Allow);
+        return _attempts.TryGetValue(KeyFor(email), out var attempt) ? DelayFor(attempt, now) : 0;
     }
 
     public Task RegisterFailureAsync(string email, CancellationToken cancellationToken = default)
     {
         var now = timeProvider.GetUtcNow();
+        var window = TimeSpan.FromMinutes(_options.WindowMinutes);
         _attempts.AddOrUpdate(KeyFor(email),
             _ => new Attempt(1, now),
-            (_, current) => now - current.LastFailure >= TimeSpan.FromMinutes(_options.WindowMinutes)
+            (_, current) => now - current.LastFailure >= window
                 ? new Attempt(1, now)
                 : new Attempt(current.Failures + 1, now));
+        Prune();
         return Task.CompletedTask;
     }
 
@@ -66,9 +47,43 @@ public sealed class LoginThrottle(IOptions<LoginThrottleOptions> options, TimePr
         return Task.CompletedTask;
     }
 
-    private int DelayFor(int failures)
+    /// <summary>Drops expired records first, then the oldest ones, until the store is under the ceiling.</summary>
+    private void Prune()
     {
-        var over = failures - _options.FreeAttempts;
+        if (_attempts.Count <= _options.MaxEntries) return;
+
+        lock (_pruneGate)
+        {
+            if (_attempts.Count <= _options.MaxEntries) return;
+            var window = TimeSpan.FromMinutes(_options.WindowMinutes);
+            var now = timeProvider.GetUtcNow();
+            foreach (var entry in _attempts)
+            {
+                if (now - entry.Value.LastFailure >= window) _attempts.TryRemove(entry.Key, out _);
+            }
+
+            while (_attempts.Count > _options.MaxEntries)
+            {
+                string? oldest = null;
+                var oldestAt = DateTimeOffset.MaxValue;
+                foreach (var entry in _attempts)
+                {
+                    if (entry.Value.LastFailure < oldestAt)
+                    {
+                        oldestAt = entry.Value.LastFailure;
+                        oldest = entry.Key;
+                    }
+                }
+                if (oldest is null) break;
+                _attempts.TryRemove(oldest, out _);
+            }
+        }
+    }
+
+    private int DelayFor(Attempt attempt, DateTimeOffset now)
+    {
+        if (now - attempt.LastFailure >= TimeSpan.FromMinutes(_options.WindowMinutes)) return 0;
+        var over = attempt.Failures - _options.FreeAttempts;
         if (over <= 0) return 0;
         return (int)Math.Min((long)over * _options.SecondsPerFailure, _options.MaxDelaySeconds);
     }

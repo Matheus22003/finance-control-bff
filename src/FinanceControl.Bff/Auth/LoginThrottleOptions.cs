@@ -26,4 +26,9 @@ public sealed class LoginThrottleOptions
     // Failures older than this are forgotten, so a legitimate owner recovers after the window without help.
     [Range(1, 1_440)]
     public int WindowMinutes { get; init; } = 15;
+
+    // Ceiling on tracked accounts: once it is reached the expired records go first and then the oldest, so a
+    // flood of distinct addresses cannot grow memory without bound.
+    [Range(100, 1_000_000)]
+    public int MaxEntries { get; init; } = 20_000;
 }
