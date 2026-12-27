@@ -51,6 +51,17 @@ jobs:
             echo "::notice::A branch base ainda não possui contrato OpenAPI; comparação inaugural ignorada."
           fi
 
+      # Excecao estreita e datada. Dona: Infra Operations (Finance Control).
+      # Escopo: apenas a retirada do sucesso 201 de POST /api/v1/friends/requests (P6).
+      # Expira: retirada do POST /api/v1/friends/requests (P6-v2) — ao remover a rota,
+      # remover tambem a linha de openapi/oasdiff-err-ignore.txt.
+      # Residual declarado: a linha casa a mensagem, nao o status de destino; perdoa
+      # qualquer retirada do 201 naquela rota, INCLUSIVE substitui-lo por outro sucesso
+      # com corpo (ex.: 200 com o mesmo FriendshipResponse). A cobertura desse caso sao os
+      # testes P6 do BFF (FriendRequestsNeutralResponseTests, 22 casos), no mesmo job.
+      # O destino e imposto pelo portao seguinte (scripts/exigir-contrato-p6.py): o contrato do
+      # HEAD tem de ter o 201 ausente e o 202 presente e SEM corpo. Este passo compara
+      # origin/<base> -> HEAD; a direcao inversa (head -> base) nao e verificada aqui.
       - name: Bloquear breaking changes no OpenAPI
         if: github.event_name == 'pull_request' && steps.base-contract.outputs.exists == 'true'
         uses: oasdiff/oasdiff-action/breaking@v0.1.10
@@ -58,6 +69,18 @@ jobs:
           base: origin/${{ github.base_ref }}:openapi/openapi-v1.json
           revision: HEAD:openapi/openapi-v1.json
           fail-on: ERR
+          err-ignore: openapi/oasdiff-err-ignore.txt
+
+      # Portao do contrato do P6. A excecao textual do oasdiff casa a mensagem, nao o
+      # destino: ela perdoaria 201->204 ou um 200 com corpo. Este passo le o contrato do
+      # HEAD e exige, so para POST /api/v1/friends/requests, que o 201 tenha saido e que
+      # a resposta seja 202 SEM corpo. Sem rede, sem dependencias (python3 do runner).
+      # Dona: Infra Operations (Finance Control). Revisto pela QA Release no parecer do PR.
+      # Expira: retirada do POST /api/v1/friends/requests (P6-v2) — remover com a rota.
+      - name: Exigir 202 vazio em POST /api/v1/friends/requests (P6)
+        if: github.event_name == 'pull_request' && steps.base-contract.outputs.exists == 'true'
+        shell: bash
+        run: python3 scripts/exigir-contrato-p6.py openapi/openapi-v1.json
 
       - name: Configurar .NET
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
