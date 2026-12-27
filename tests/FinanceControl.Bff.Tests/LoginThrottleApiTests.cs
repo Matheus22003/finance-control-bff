@@ -70,10 +70,18 @@ public sealed class LoginThrottleApiTests
             WithoutTraceId(await real.Content.ReadAsStringAsync()),
             WithoutTraceId(await missing.Content.ReadAsStringAsync()));
 
-        // Same number of failures: the delay the app asks for is the same for both accounts.
-        var throttle = factory.Services.GetRequiredService<LoginThrottle>();
-        Assert.Equal(throttle.DelayFor(BffApplicationFactory.DemoEmail), throttle.DelayFor(unknown));
-        Assert.True(throttle.DelayFor(unknown) > 0);
+        // One more wrong try for each: from the second failure on the answer is delayed. The wait the app actually
+        // applied, read from the recording clock rather than the counter, must be the same for both accounts — that
+        // is what catches "delay only real accounts" (M3), which the counter alone would hide.
+        using var realAgain = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", "198.51.100.10");
+        var realDelay = clock.RequestedDelays[^1];
+        using var missingAgain = await PostLoginAsync(client, unknown, "WrongPassword1!", "198.51.100.11");
+        var missingDelay = clock.RequestedDelays[^1];
+
+        Assert.Equal(HttpStatusCode.Unauthorized, realAgain.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, missingAgain.StatusCode);
+        Assert.True(realDelay > TimeSpan.Zero, "The real account was not delayed.");
+        Assert.Equal(realDelay, missingDelay);
     }
 
     [Fact]
