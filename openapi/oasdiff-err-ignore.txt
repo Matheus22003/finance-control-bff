@@ -1,1 +1,0 @@
-POST /api/v1/friends/requests removed the success response with the status `201`
