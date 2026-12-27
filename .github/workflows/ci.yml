@@ -58,8 +58,10 @@ jobs:
       # Residual declarado: a linha casa a mensagem, nao o status de destino; perdoa
       # qualquer retirada do 201 naquela rota, INCLUSIVE substitui-lo por outro sucesso
       # com corpo (ex.: 200 com o mesmo FriendshipResponse). A cobertura desse caso sao os
-      # testes P6 do BFF (FriendRequestsNeutralResponseTests, 19 casos), no mesmo job.
-      # A reciproca continua bloqueada: reintroduzir o 201 com corpo (head->base) da erro.
+      # testes P6 do BFF (FriendRequestsNeutralResponseTests, 22 casos), no mesmo job.
+      # O destino e imposto pelo portao seguinte (scripts/exigir-contrato-p6.py): o contrato do
+      # HEAD tem de ter o 201 ausente e o 202 presente e SEM corpo. Este passo compara
+      # origin/<base> -> HEAD; a direcao inversa (head -> base) nao e verificada aqui.
       - name: Bloquear breaking changes no OpenAPI
         if: github.event_name == 'pull_request' && steps.base-contract.outputs.exists == 'true'
         uses: oasdiff/oasdiff-action/breaking@v0.1.10
