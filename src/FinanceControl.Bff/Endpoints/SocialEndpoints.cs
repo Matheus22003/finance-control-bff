@@ -9,11 +9,16 @@ namespace FinanceControl.Bff.Endpoints;
 public static class SocialEndpoints
 {
     public const string FriendRequestsRateLimitPolicy = "friend-requests";
-    // P6-7/§7: declared here and overridable in configuration (RateLimiting:FriendRequestsPermitLimit and
-    // RateLimiting:FriendRequestsWindowSeconds). Key of the bucket: the authenticated account (JWT "sub"),
-    // never the IP or a forwarding header; the window is a fixed window.
+    // P6-7/§7, with the QA Release finding A1: two fixed-window buckets per authenticated account (JWT "sub"),
+    // never the IP or a forwarding header. The attempts bucket is wide and covers every well-formed request
+    // (including missing targets); the creations bucket is narrow and only consumed when the request is about to
+    // be created in the debt-service (existing target, not self). Declared here and overridable in configuration
+    // (RateLimiting:FriendRequestsPermitLimit / FriendRequestsWindowSeconds for creations,
+    // RateLimiting:FriendRequestsAttemptsPermitLimit / FriendRequestsAttemptsWindowSeconds for attempts).
     public const int FriendRequestsPermitLimit = 10;
     public const int FriendRequestsWindowSeconds = 60;
+    public const int FriendRequestsAttemptsPermitLimit = 60;
+    public const int FriendRequestsAttemptsWindowSeconds = 60;
 
     public static RouteGroupBuilder MapSocialEndpoints(this RouteGroupBuilder group)
     {
@@ -55,6 +60,7 @@ public static class SocialEndpoints
                 UserManager<ApplicationUser> userManager,
                 IDebtServiceClient client,
                 NotificationService notifications,
+                FriendRequestsLimiter limiter,
                 CancellationToken cancellationToken) =>
             {
                 // ADENDA P6-3 §2: surrounding spaces are normalised before validation, so a pasted
@@ -78,11 +84,30 @@ public static class SocialEndpoints
                     });
                 }
 
+                // QA finding A1: the wide attempts bucket is consumed by every well-formed attempt, after the
+                // syntax validation (malformed input never reaches it) and before any lookup or debt-service call,
+                // so a missing target costs an attempt but never a creation; the narrow creations bucket is only
+                // reached when the request is about to be handed to the debt-service. Both 429 answers are the
+                // same neutral ProblemDetails, each with Retry-After equal to its own declared window.
+                var partitionKey = FriendRequestsLimiter.PartitionKey(context);
+                using var attemptLease = limiter.TryAcquireAttempt(partitionKey);
+                if (attemptLease is null)
+                {
+                    return TooManyRequests(context, limiter.AttemptsWindowSeconds);
+                }
+
                 var requester = await UserEndpoints.FindCurrentAsync(context.User, userManager);
                 var target = await userManager.FindByEmailAsync(email);
                 if (target is null || target.Id == requester.Id)
                 {
                     return Results.Accepted();
+                }
+
+                // QA finding A1: a creation is counted only here, right before the debt-service call.
+                using var creationLease = limiter.TryAcquireCreation(partitionKey);
+                if (creationLease is null)
+                {
+                    return TooManyRequests(context, limiter.WindowSeconds);
                 }
 
                 try
@@ -115,7 +140,6 @@ public static class SocialEndpoints
                     cancellationToken);
                 return Results.Accepted();
             })
-            .RequireRateLimiting(FriendRequestsRateLimitPolicy)
             .Produces(StatusCodes.Status202Accepted)
             .ProducesValidationProblem()
             .ProducesProblem(StatusCodes.Status429TooManyRequests);
@@ -354,19 +378,41 @@ public static class SocialEndpoints
     private static UserSnapshotRequest ToSnapshot(ApplicationUser user) =>
         new(user.Id, user.DisplayName, user.Email!);
 
-    // P6-3 (with the addendum): syntax check only, on the trimmed email, run before any lookup and answerable the
-    // same way for an existing address and a made-up one. The validation message never echoes the input. The
-    // registration policy is not reused on purpose: it rejects reserved top-level domains, which would refuse
-    // well-formed addresses that simply do not belong to an account.
-    private static bool IsWellFormedEmail(string email)
+    // P6-3 (with the addendum), QA Release finding A2: the registration policy's syntax rules (local part,
+    // domain labels: at least two, each 1-63 characters starting and ending in a letter or digit, punycode
+    // validated) applied to the trimmed email before any lookup, so an address with an invalid label is refused
+    // here (400, identical for a real and a made-up address) instead of reaching the debt-service and coming back
+    // as a distinguishable upstream 400. The reserved top-level domains (test, local, example, ...) are the one
+    // rule deliberately not inherited: they refuse well-formed addresses that simply do not belong to an account.
+    private static bool IsWellFormedEmail(string email) =>
+        EmailAddressPolicy.IsValid(email, allowReservedTopLevelDomains: true);
+
+    // P6-7 / §7: a non-positive number in any of the four keys fails at startup instead of disabling a bucket
+    // silently. Called right after the host is built, so configuration added by tests or the environment counts.
+    public static void ValidateFriendRequestsLimiter(IConfiguration configuration)
     {
-        if (email.Length > 254 || email.Any(char.IsWhiteSpace)) return false;
+        var keys = new (string Key, int Default)[]
+        {
+            ("RateLimiting:FriendRequestsPermitLimit", FriendRequestsPermitLimit),
+            ("RateLimiting:FriendRequestsWindowSeconds", FriendRequestsWindowSeconds),
+            ("RateLimiting:FriendRequestsAttemptsPermitLimit", FriendRequestsAttemptsPermitLimit),
+            ("RateLimiting:FriendRequestsAttemptsWindowSeconds", FriendRequestsAttemptsWindowSeconds)
+        };
+        foreach (var (key, defaultValue) in keys)
+        {
+            if (configuration.GetValue(key, defaultValue) < 1)
+            {
+                throw new InvalidOperationException($"{key} must be greater than zero.");
+            }
+        }
+    }
 
-        var separator = email.IndexOf('@');
-        if (separator <= 0 || separator != email.LastIndexOf('@') || separator == email.Length - 1) return false;
-
-        var domain = email[(separator + 1)..];
-        return domain.Contains('.') && domain[0] != '.' && domain[^1] != '.' &&
-            !domain.Contains("..", StringComparison.Ordinal);
+    private static IResult TooManyRequests(HttpContext context, int windowSeconds)
+    {
+        context.Response.Headers.RetryAfter = windowSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return Results.Problem(
+            statusCode: StatusCodes.Status429TooManyRequests,
+            title: "Too many requests",
+            detail: "Too many requests were made. Try again shortly.");
     }
 }
