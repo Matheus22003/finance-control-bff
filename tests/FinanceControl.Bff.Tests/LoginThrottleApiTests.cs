@@ -94,6 +94,30 @@ public sealed class LoginThrottleApiTests
         Assert.Equal(HttpStatusCode.OK, friendOk.StatusCode);
     }
 
+    // A successful sign-in clears the failures: the owner who remembers the password is not left half-throttled.
+    [Fact]
+    public async Task SuccessfulSignIn_ResetsTheAccountsFailures()
+    {
+        using var factory = WithThrottle(free: 1, secondsPerFailure: 60, maxDelay: 120, windowMinutes: 15);
+        using var client = CreateHttpsClient(factory);
+
+        // One free failure, then the correct password: the counter goes back to zero.
+        using var wrong = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", "198.51.100.10");
+        Assert.Equal(HttpStatusCode.Unauthorized, wrong.StatusCode);
+        using var ok = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, BffApplicationFactory.DemoPassword, "198.51.100.10");
+        Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
+
+        // The free allowance is available again: two more wrong tries are 401. Without the reset the account
+        // would already carry one failure, so the second of these would come back 429.
+        for (var attempt = 1; attempt <= 2; attempt++)
+        {
+            using var wrongAgain = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", $"198.51.100.{10 + attempt}");
+            Assert.Equal(HttpStatusCode.Unauthorized, wrongAgain.StatusCode);
+        }
+        using var throttle = await PostLoginAsync(client, BffApplicationFactory.DemoEmail, "WrongPassword1!", "198.51.100.20");
+        Assert.Equal(HttpStatusCode.TooManyRequests, throttle.StatusCode);
+    }
+
     private static WebApplicationFactory<Program> WithThrottle(int free, int secondsPerFailure, int maxDelay,
         int windowMinutes) =>
         new BffApplicationFactory("Production", enableTestClientIpHeader: true)
