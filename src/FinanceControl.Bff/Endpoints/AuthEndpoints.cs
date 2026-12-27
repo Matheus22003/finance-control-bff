@@ -39,9 +39,11 @@ public static class AuthEndpoints
                 "duplicate email.")
             .Produces<RegistrationResponse>(202).ProducesValidationProblem().ProducesProblem(429);
         group.MapPost("/auth/login", Login).AllowAnonymous().RequireRateLimiting("auth-sensitive").WithTags("Auth")
-            .Produces<LoginResponse>().ProducesValidationProblem().ProducesProblem(401).ProducesProblem(403);
+            .Produces<LoginResponse>().ProducesValidationProblem().ProducesProblem(401).ProducesProblem(403)
+            .ProducesProblem(StatusCodes.Status429TooManyRequests);
         group.MapPost("/auth/mobile/login", MobileLogin).AllowAnonymous().RequireRateLimiting("auth-sensitive").WithTags("Mobile Auth")
-            .Produces<MobileSessionResponse>().ProducesValidationProblem().ProducesProblem(401).ProducesProblem(403);
+            .Produces<MobileSessionResponse>().ProducesValidationProblem().ProducesProblem(401).ProducesProblem(403)
+            .ProducesProblem(StatusCodes.Status429TooManyRequests);
         group.MapPost("/auth/mobile/refresh", MobileRefresh).AllowAnonymous().RequireRateLimiting("auth-refresh").WithTags("Mobile Auth")
             .Produces<MobileSessionResponse>().ProducesValidationProblem().ProducesProblem(401);
         group.MapPost("/auth/mobile/logout", MobileLogout).AllowAnonymous().RequireRateLimiting("auth-refresh").WithTags("Mobile Auth")
