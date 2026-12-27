@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
+using FinanceControl.Bff.Clients.Debt;
 using FinanceControl.Bff.Clients.Finance;
 using FinanceControl.Bff.Contracts.Auth;
 using FinanceControl.Bff.Contracts.Reports;
@@ -17,8 +18,6 @@ namespace FinanceControl.Bff.Tests;
 // highlighted, and a window with no movement at all has no best month (null).
 public sealed class ReportHighlightsBestMonthTests(BffApplicationFactory factory) : IClassFixture<BffApplicationFactory>
 {
-    private static readonly Guid ExpenseId = Guid.Parse("716963d9-e79b-42ca-bbc7-e99c3fb8f438");
-
     [Fact]
     public async Task WindowWithNoMovement_ReturnsNullBestMonth_AndKeepsEveryMonth()
     {
@@ -124,8 +123,7 @@ public sealed class ReportHighlightsBestMonthTests(BffApplicationFactory factory
             "\"Mensal\";\"2026-10\";0.00;0.00;0.00;0.00;0.00;0.00",
             "\"Mensal\";\"2026-11\";0.00;0.00;0.00;0.00;0.00;0.00",
             "\"Mensal\";\"2026-12\";0.00;43.75;-43.75;0.00;0.00;0.00",
-            "\"Categoria financeira\";\"Alimentação\";0.00;43.75;-43.75;0.00;0.00;0.00",
-            "\"Categoria de divida\";\"TRAVEL\";0.00;0.00;0.00;200.00;80.00;450.00") + Environment.NewLine;
+            "\"Categoria financeira\";\"Alimentação\";0.00;43.75;-43.75;0.00;0.00;0.00") + Environment.NewLine;
         var preamble = new byte[] { 0xEF, 0xBB, 0xBF };
         Assert.Equal(preamble.Concat(Encoding.UTF8.GetBytes(expected)), csv);
     }
@@ -140,6 +138,8 @@ public sealed class ReportHighlightsBestMonthTests(BffApplicationFactory factory
         {
             services.RemoveAll<IFinanceServiceClient>();
             services.AddSingleton<IFinanceServiceClient>(finance);
+            services.RemoveAll<IDebtServiceClient>();
+            services.AddSingleton<IDebtServiceClient>(new NoDebtClient());
         }));
     }
 
@@ -175,6 +175,12 @@ public sealed class ReportHighlightsBestMonthTests(BffApplicationFactory factory
         response.EnsureSuccessStatusCode();
         Assert.Equal("text/csv", response.Content.Headers.ContentType?.MediaType);
         return await response.Content.ReadAsByteArrayAsync();
+    }
+
+    private sealed class NoDebtClient : DebtServiceClientStub
+    {
+        public override Task<DebtReportResponse> GetReportAsync(DateOnly from, DateOnly to, CancellationToken cancellationToken) =>
+            Task.FromResult(new DebtReportResponse(from, to, 0m, 0m, 0m, 0, 0, [], [], []));
     }
 
     private sealed class MultiMonthFinanceClient(IReadOnlyList<FinanceReportMonthResponse> months) : FinanceServiceClientStub
